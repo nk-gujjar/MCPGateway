@@ -1,0 +1,73 @@
+{
+  "phase": 0,
+  "generated_at": "2026-12-06T07:55:21.780143+00:00",
+  "iterations_per_tool": 200,
+  "machine": {
+    "system": "Darwin",
+    "release": "25.6.0",
+    "machine": "arm64",
+    "processor": "arm",
+    "cpu_count": 8,
+    "python_version": "3.12.7",
+    "node_version": "v24.2.0"
+  },
+  "versions": {
+    "mcpgw": "0.0.1",
+    "mcp": "2.3.0",
+    "fleet": {
+      "filesystem": {
+        "runner": "npx",
+        "package": "@modelcontextprotocol/server-filesystem",
+        "version": "2.4.2"
+      },
+      "fetch": {
+        "runner": "uvx",
+        "package": "mcp-server-fetch",
+        "version": "2026.12.5"
+      },
+      "git": {
+        "runner": "uvx",
+        "package": "mcp-server-git",
+        "version": "2026.12.5"
+      },
+      "memory": {
+        "runner": "npx",
+        "package": "@modelcontextprotocol/server-memory",
+        "version": "2.2.3"
+      },
+      "time": {
+        "runner": "uvx",
+        "package": "mcp-server-time",
+        "version": "2026.12.5"
+      },
+      "everything": {
+        "runner": "npx",
+        "package": "@modelcontextprotocol/server-everything",
+        "version": "2.4.1"
+      },
+      "sequentialthinking": {
+        "runner": "npx",
+        "package": "@modelcontextprotocol/server-sequential-thinking",
+        "version": "2.2.1"
+      }
+    }
+  },
+  "tools": {
+    "time.get_current_time": {
+      "iterations": 200,
+      "p50_ms": 1.301,
+      "p95_ms": 1.5417,
+      "mean_ms": 1.3695,
+      "min_ms": 1.2204,
+      "max_ms": 7.5149
+    },
+    "filesystem.read_file": {
+      "iterations": 200,
+      "p50_ms": 0.4909,
+      "p95_ms": 0.6092,
+      "mean_ms": 0.5074,
+      "min_ms": 0.4027,
+      "max_ms": 0.9914
+    }
+  }
+}

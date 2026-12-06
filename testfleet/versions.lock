@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "servers": {
+    "filesystem": {
+      "runner": "npx",
+      "package": "@modelcontextprotocol/server-filesystem",
+      "version": "2.4.2"
+    },
+    "fetch": {
+      "runner": "uvx",
+      "package": "mcp-server-fetch",
+      "version": "2026.12.5"
+    },
+    "git": {
+      "runner": "uvx",
+      "package": "mcp-server-git",
+      "version": "2026.12.5"
+    },
+    "memory": {
+      "runner": "npx",
+      "package": "@modelcontextprotocol/server-memory",
+      "version": "2.2.3"
+    },
+    "time": {
+      "runner": "uvx",
+      "package": "mcp-server-time",
+      "version": "2026.12.5"
+    },
+    "everything": {
+      "runner": "npx",
+      "package": "@modelcontextprotocol/server-everything",
+      "version": "2.4.1"
+    },
+    "sequentialthinking": {
+      "runner": "npx",
+      "package": "@modelcontextprotocol/server-sequential-thinking",
+      "version": "2.2.1"
+    }
+  }
+}

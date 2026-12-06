@@ -1,0 +1,4 @@
+Meeting notes (2026-12-01)
+- Reviewed gateway Phase 0 test fleet setup.
+- All sandbox documents use synthetic data only.
+- Next milestone: verify all 14 fleet servers start and list tools.
