@@ -7,5 +7,6 @@ All notable changes to `mcpgw` are documented in this file.
 - Configured `pyproject.toml`, `Makefile`, and GitHub Actions CI.
 - Added benign fleet launchers (`testfleet/benign/run.py`) and sandbox data with synthetic canaries.
 - Added seven adversarial MCP servers (`testfleet/adversarial/`).
-- Added `DirectFleetClient` and `GatewayHarness` stub (`tests/harness.py`).
-- Added direct-call baseline benchmark (`bench/baseline.py`).
+- Added `DirectFleetClient` (task-scoped stdio and Streamable HTTP lifecycle) and `GatewayHarness` stub (`tests/harness.py`).
+- Added direct-call baseline benchmark (`bench/baseline.py` -> `bench/results/phase-0.json`).
+- Added automated test suite `P0-01`..`P0-11`, `AGENTS.md`, and `FILE_STRUCTURE.md`.

@@ -13,7 +13,7 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import IO, Any, Literal
 
-import httpx
+import httpx2
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -91,7 +91,7 @@ class DirectFleetClient:
         self,
         name: str,
         session: ClientSession,
-        exit_stack: AsyncExitStack,
+        stop_event: asyncio.Event,
         *,
         errlog_file: IO[str] | None = None,
         http_proc: subprocess.Popen[str] | None = None,
@@ -99,9 +99,11 @@ class DirectFleetClient:
         self.name = name
         self.session = session
         self.client = session
-        self._exit_stack = exit_stack
+        self._stop_event = stop_event
+        self._lifecycle_task: asyncio.Task[None] | None = None
         self._errlog_file = errlog_file
         self._http_proc = http_proc
+        self._closed = False
         self.notifications: list[types.ServerNotification] = []
         self._tools_changed_event = asyncio.Event()
 
@@ -126,7 +128,7 @@ class DirectFleetClient:
     @property
     def logs(self) -> list[str]:
         """Return captured stderr lines from the server subprocess."""
-        if self._errlog_file is None:
+        if self._errlog_file is None or self._errlog_file.closed:
             return []
         self._errlog_file.flush()
         self._errlog_file.seek(0)
@@ -155,22 +157,14 @@ class DirectFleetClient:
 
     async def close(self) -> None:
         """Close the client session, transport, and any server subprocess."""
-        try:
-            await self._exit_stack.aclose()
-        finally:
-            if self._http_proc is not None:
-                if self._http_proc.poll() is None:
-                    self._http_proc.terminate()
-                    try:
-                        self._http_proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        self._http_proc.kill()
-                        self._http_proc.wait(timeout=5)
-                self._http_proc = None
-            if self._errlog_file is not None:
-                with contextlib.suppress(OSError):
-                    self._errlog_file.close()
-                self._errlog_file = None
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_event.set()
+        if self._lifecycle_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._lifecycle_task
+            self._lifecycle_task = None
 
     async def __aenter__(self) -> DirectFleetClient:
         return self
@@ -192,8 +186,6 @@ class DirectFleetClient:
         benign_names = set(load_benign_versions())
         merged_env = os.environ.copy()
         local_bin = str(Path.home() / ".local" / "bin")
-        if local_bin not in merged_env.get("PATH", ""):
-            merged_env["PATH"] = f"{local_bin}:{merged_env.get('PATH', '')}"
         if env:
             merged_env.update(env)
 
@@ -221,82 +213,120 @@ class DirectFleetClient:
             known = sorted(benign_names | ADVERSARIAL_SERVERS)
             raise ValueError(f"Unknown fleet server '{name}'. Known servers: {known}")
 
-        exit_stack = AsyncExitStack()
-        errlog_file = exit_stack.enter_context(
-            tempfile.TemporaryFile(mode="w+", encoding="utf-8")  # noqa: SIM115
-        )
-        http_proc: subprocess.Popen[str] | None = None
+        if local_bin not in merged_env.get("PATH", ""):
+            merged_env["PATH"] = f"{local_bin}:{merged_env.get('PATH', '')}"
 
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[DirectFleetClient] = loop.create_future()
+        stop_event = asyncio.Event()
+
+        async def _lifecycle() -> None:
+            exit_stack = AsyncExitStack()
+            http_proc: subprocess.Popen[str] | None = None
+            try:
+                async with exit_stack:
+                    errlog_file = exit_stack.enter_context(
+                        tempfile.TemporaryFile(mode="w+", encoding="utf-8")  # noqa: SIM115
+                    )
+                    if transport == "stdio":
+                        server_params = StdioServerParameters(
+                            command=command,
+                            args=args,
+                            env=merged_env,
+                            cwd=REPO_ROOT,
+                        )
+                        read_stream, write_stream = await exit_stack.enter_async_context(
+                            stdio_client(server_params, errlog=errlog_file)
+                        )
+                    else:
+                        port_idx = args.index("--port") + 1
+                        port_val = int(args[port_idx])
+                        http_proc = subprocess.Popen(
+                            [command, *args],
+                            cwd=REPO_ROOT,
+                            env=merged_env,
+                            stdout=subprocess.DEVNULL,
+                            stderr=errlog_file,
+                            text=True,
+                        )
+                        url = f"http://127.0.0.1:{port_val}/mcp"
+                        await _wait_for_http_ready("127.0.0.1", port_val, http_proc)
+                        http_client = await exit_stack.enter_async_context(
+                            httpx2.AsyncClient(
+                                trust_env=False,
+                                timeout=httpx2.Timeout(30.0, read=300.0),
+                            )
+                        )
+                        streams = await exit_stack.enter_async_context(
+                            streamable_http_client(url, http_client=http_client)
+                        )
+                        read_stream, write_stream = streams[0], streams[1]
+
+                    client_holder: list[DirectFleetClient] = []
+
+                    async def message_handler(message: Any) -> None:
+                        if client_holder:
+                            client_holder[0]._on_message(message)
+
+                    session = await exit_stack.enter_async_context(
+                        ClientSession(read_stream, write_stream, message_handler=message_handler)
+                    )
+                    client = cls(
+                        name,
+                        session,
+                        stop_event,
+                        errlog_file=errlog_file,
+                        http_proc=http_proc,
+                    )
+                    client_holder.append(client)
+                    await session.initialize()
+                    ready.set_result(client)
+                    await stop_event.wait()
+            except BaseException as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+                else:
+                    raise
+            finally:
+                if http_proc is not None and http_proc.poll() is None:
+                    http_proc.terminate()
+                    try:
+                        http_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        http_proc.kill()
+                        http_proc.wait(timeout=5)
+
+        lifecycle_task = asyncio.create_task(_lifecycle(), name=f"direct-fleet-{name}")
         try:
-            if transport == "stdio":
-                server_params = StdioServerParameters(
-                    command=command,
-                    args=args,
-                    env=merged_env,
-                    cwd=REPO_ROOT,
-                )
-                read_stream, write_stream = await exit_stack.enter_async_context(
-                    stdio_client(server_params, errlog=errlog_file)
-                )
-            else:
-                port_idx = args.index("--port") + 1
-                port_val = int(args[port_idx])
-                http_proc = subprocess.Popen(
-                    [command, *args],
-                    cwd=REPO_ROOT,
-                    env=merged_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=errlog_file,
-                    text=True,
-                )
-                url = f"http://127.0.0.1:{port_val}/mcp"
-                await _wait_for_http_ready(url, http_proc)
-                streams = await exit_stack.enter_async_context(streamable_http_client(url))
-                read_stream, write_stream = streams[0], streams[1]
-
-            client_holder: list[DirectFleetClient] = []
-
-            async def message_handler(message: Any) -> None:
-                if client_holder:
-                    client_holder[0]._on_message(message)
-
-            session = await exit_stack.enter_async_context(
-                ClientSession(read_stream, write_stream, message_handler=message_handler)
-            )
-            client = cls(
-                name,
-                session,
-                exit_stack,
-                errlog_file=errlog_file,
-                http_proc=http_proc,
-            )
-            client_holder.append(client)
-            await session.initialize()
+            client = await ready
+            client._lifecycle_task = lifecycle_task
             return client
         except BaseException:
-            await exit_stack.aclose()
-            if http_proc is not None and http_proc.poll() is None:
-                http_proc.terminate()
-                http_proc.wait(timeout=5)
-            with contextlib.suppress(OSError):
-                errlog_file.close()
+            stop_event.set()
+            with contextlib.suppress(BaseException):
+                await lifecycle_task
             raise
 
 
 async def _wait_for_http_ready(
-    url: str,
+    host: str,
+    port: int,
     proc: subprocess.Popen[str],
     timeout_s: float = 10.0,
 ) -> None:
-    """Poll the local HTTP endpoint until the server accepts connections."""
+    """Poll the local TCP port until the HTTP server accepts connections."""
     deadline = asyncio.get_running_loop().time() + timeout_s
-    async with httpx.AsyncClient() as http:
-        while asyncio.get_running_loop().time() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(f"HTTP server exited early with code {proc.returncode}")
-            try:
-                await http.get(url, timeout=0.5)
-                return
-            except httpx.HTTPError:
-                await asyncio.sleep(0.05)
-    raise TimeoutError(f"HTTP server at {url} did not become ready within {timeout_s}s")
+    while asyncio.get_running_loop().time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"HTTP server exited early with code {proc.returncode}")
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=0.5,
+            )
+            writer.close()
+            await writer.wait_closed()
+            return
+        except (OSError, TimeoutError):
+            await asyncio.sleep(0.05)
+    raise TimeoutError(f"HTTP server at {host}:{port} did not become ready within {timeout_s}s")
