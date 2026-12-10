@@ -80,3 +80,9 @@ branch = true
 # Phase-wide targets per README.md: 85% overall, 90% on policy, provenance, and evidence.
 fail_under = 85
 show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "\\.\\.\\.",
+]

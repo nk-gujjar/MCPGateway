@@ -1,0 +1,68 @@
+{
+  "phase": 1,
+  "generated_at": "2026-12-09T18:51:28.860258+00:00",
+  "iterations_per_tool": 200,
+  "baseline_file": "bench/results/phase-0.json",
+  "versions": {
+    "mcpgw": "0.0.1",
+    "mcp": "2.3.0"
+  },
+  "transports": {
+    "stdio": {
+      "startup_ms": 2344.6567,
+      "list_5_upstreams": {
+        "iterations": 10,
+        "p50_ms": 2.4585,
+        "p95_ms": 3.331
+      },
+      "tools": {
+        "time.get_current_time": {
+          "iterations": 200,
+          "p50_ms": 2.0709,
+          "p95_ms": 2.4849,
+          "min_ms": 1.9293,
+          "max_ms": 8.7731,
+          "overhead_p50_ms": 0.7699,
+          "overhead_p95_ms": 0.9432
+        },
+        "filesystem.read_file": {
+          "iterations": 200,
+          "p50_ms": 1.2254,
+          "p95_ms": 1.4698,
+          "min_ms": 1.0904,
+          "max_ms": 2.9478,
+          "overhead_p50_ms": 0.7345,
+          "overhead_p95_ms": 0.8606
+        }
+      }
+    },
+    "http": {
+      "startup_ms": 1753.3667,
+      "list_5_upstreams": {
+        "iterations": 10,
+        "p50_ms": 4.2638,
+        "p95_ms": 5.4448
+      },
+      "tools": {
+        "time.get_current_time": {
+          "iterations": 200,
+          "p50_ms": 2.9816,
+          "p95_ms": 3.2598,
+          "min_ms": 2.6524,
+          "max_ms": 24.9983,
+          "overhead_p50_ms": 1.6806,
+          "overhead_p95_ms": 1.7181
+        },
+        "filesystem.read_file": {
+          "iterations": 200,
+          "p50_ms": 2.1349,
+          "p95_ms": 2.536,
+          "min_ms": 1.8771,
+          "max_ms": 4.301,
+          "overhead_p50_ms": 1.644,
+          "overhead_p95_ms": 1.9268
+        }
+      }
+    }
+  }
+}
