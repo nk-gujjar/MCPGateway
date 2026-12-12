@@ -2,6 +2,13 @@
 
 All notable changes to `mcpgw` are documented in this file.
 
+## [0.3.0] - Phase 3 (Tool pinning, quarantine, and definition inspector)
+- Implemented `mcpgw.inspect` pure definition inspector (`inspect_definition`, `Finding`, `Severity`, detecting hidden tags, invisible/bidi unicode, HTML/Markdown comments, prompt injection, sensitive files, cross-tool exfiltration, base64 blobs, excessive length, and schema-embedded instructions).
+- Implemented `mcpgw.pins` (`canonicalize_definition`, `hash_definition`, `diff_definitions`, and SQLite WAL `PinStore` supporting `tofu`/`hold`, quarantine on drift, `approve`/`reject`, and restart persistence).
+- Extended `mcpgw.policy` with `when.definition_severity_gte` and `decision: quarantine` support, and integrated pin reconciliation + quarantine filtering + `deny.pin_mismatch` enforcement into `GatewayServer` and `UpstreamRegistry`.
+- Added `mcpgw pins list|diff|approve|reject` CLI commands with `admin` evidence logging.
+- Added labeled tool definition corpus (`tests/data/definitions/corpus.json`: 105 benign, 35 poisoned), Phase 3 unit/fuzz/integration/adversarial/corpus tests, and `bench/phase3.py` (`bench/results/phase-3.json`).
+
 ## [0.2.0] - Phase 2 (Identity, fast-path policy, and evidence log v0)
 - Implemented `mcpgw.identity` (`RunContext`, `IdentityRecord`, `Authenticator`, `mcpgw_<id>_<secret>` key generation and constant-time SHA-256 verification).
 - Implemented `mcpgw.policy` (`mypy` strict pure-function `evaluate_fast`, `bucket_take` token bucket, `consume_limits`, YAML loader with line-numbered errors, `off`/`audit`/`enforce` modes).

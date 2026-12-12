@@ -222,7 +222,7 @@ async def test_p2_i_03_stdio_identity_from_config(tmp_path: Path) -> None:
 
     store = EvidenceStore(db_path)
     try:
-        rows = store.tail(10)
+        rows = [r for r in store.tail(50) if r.kind == "call"]
         assert len(rows) == 1
         assert rows[0].identity == "local-dev"
         assert rows[0].decision == "allow"
@@ -286,7 +286,7 @@ async def test_p2_i_04_denied_tools_filtered_and_rejected_on_direct_call(
 
     store = EvidenceStore(db_path)
     try:
-        rows = store.tail(10)
+        rows = [r for r in store.tail(50) if r.kind == "call"]
         assert len(rows) == 3
         assert rows[0].decision == "allow"
         assert rows[1].decision == "deny" and rows[1].reason == "deny.rule"
@@ -321,7 +321,7 @@ async def test_p2_i_05_audit_mode_allows_and_marks_would_deny(tmp_path: Path) ->
 
     store = EvidenceStore(db_path)
     try:
-        rows = store.tail(10)
+        rows = [r for r in store.tail(50) if r.kind == "call"]
         assert len(rows) == 1
         assert rows[0].decision == "allow"
         assert rows[0].reason == "allow.audit"
@@ -356,8 +356,9 @@ async def test_p2_i_07_100_parallel_calls_produce_gapless_chain(tmp_path: Path) 
     try:
         verification = store.verify_chain()
         assert verification.ok
-        assert verification.checked_count == 100
-        rows = store.tail(100)
-        assert [r.seq for r in rows] == list(range(1, 101))
+        all_rows = store.tail(verification.checked_count)
+        call_rows = [r for r in all_rows if r.kind == "call"]
+        assert len(call_rows) == 100
+        assert [r.seq for r in all_rows] == list(range(1, verification.checked_count + 1))
     finally:
         store.close()

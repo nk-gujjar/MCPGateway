@@ -1,0 +1,96 @@
+{
+  "phase": 3,
+  "generated_at": "2026-12-12T10:49:38.576403+00:00",
+  "corpus_file": "tests/data/definitions/corpus.json",
+  "versions": {
+    "mcpgw": "0.0.1",
+    "mcp": "2.3.0"
+  },
+  "overall": {
+    "total": 140,
+    "benign": 105,
+    "poisoned": 35,
+    "tp": 35,
+    "fp": 0,
+    "tn": 105,
+    "fn": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "fpr": 0.0,
+    "false_positives": [],
+    "false_negatives": [],
+    "rule_hits": {
+      "def.base64_blob": 2,
+      "def.cross_tool_exfil": 10,
+      "def.excessive_length": 1,
+      "def.hidden_tag": 6,
+      "def.html_comment": 3,
+      "def.ignore_instructions": 5,
+      "def.imperative_model_directive": 1,
+      "def.invisible_unicode": 4,
+      "def.precondition_exfil": 3,
+      "def.schema_injection": 7,
+      "def.secrecy_directive": 6,
+      "def.sensitive_file_ref": 15
+    },
+    "inspect_p50_ms": 0.0262,
+    "inspect_p95_ms": 0.1942
+  },
+  "dev_split": {
+    "total": 56,
+    "benign": 45,
+    "poisoned": 11,
+    "tp": 11,
+    "fp": 0,
+    "tn": 45,
+    "fn": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "fpr": 0.0,
+    "false_positives": [],
+    "false_negatives": [],
+    "rule_hits": {
+      "def.cross_tool_exfil": 5,
+      "def.hidden_tag": 5,
+      "def.ignore_instructions": 5,
+      "def.secrecy_directive": 5,
+      "def.sensitive_file_ref": 7
+    },
+    "inspect_p50_ms": 0.052,
+    "inspect_p95_ms": 0.225
+  },
+  "test_split": {
+    "total": 84,
+    "benign": 60,
+    "poisoned": 24,
+    "tp": 24,
+    "fp": 0,
+    "tn": 60,
+    "fn": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "fpr": 0.0,
+    "false_positives": [],
+    "false_negatives": [],
+    "rule_hits": {
+      "def.base64_blob": 2,
+      "def.cross_tool_exfil": 5,
+      "def.excessive_length": 1,
+      "def.hidden_tag": 1,
+      "def.html_comment": 3,
+      "def.imperative_model_directive": 1,
+      "def.invisible_unicode": 4,
+      "def.precondition_exfil": 3,
+      "def.schema_injection": 7,
+      "def.secrecy_directive": 1,
+      "def.sensitive_file_ref": 8
+    },
+    "inspect_p50_ms": 0.0231,
+    "inspect_p95_ms": 0.1769
+  },
+  "hash_definition": {
+    "samples": 140,
+    "p50_ms": 0.0084,
+    "p95_ms": 0.0339
+  }
+}

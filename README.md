@@ -2,7 +2,7 @@
 
 A verifiable MCP gateway: one MCP endpoint in front of every MCP server a client uses, with run-scoped provenance, tool definition pinning, policy enforcement, and signed hash-chained evidence.
 
-> **Status:** Phase 2 (Identity, API-key authentication, fast-path policy engine, and hash-chained SQLite evidence log). Approvals (`ask` treated as deny), tool pinning, provenance labels, and signed checkpoints are added in Phases 3–6.
+> **Status:** Phase 3 (Tool definition pinning, quarantine, and pure definition inspector). Run-scoped provenance labels/flow checks, human approvals (`ask`), and signed checkpoints are added in Phases 4–6.
 
 ## Scope Notes (v1 / Phase 2)
 
@@ -38,6 +38,11 @@ uv run mcpgw serve --transport http --config config/gateway.yaml --host 127.0.0.
 # Inspect and verify the tamper-evident evidence log
 uv run mcpgw evidence tail --db ./mcpgw.db -n 20
 uv run mcpgw evidence verify --db ./mcpgw.db
+
+# Inspect, diff, and approve/reject pinned tool definitions
+uv run mcpgw pins list --db ./mcpgw.db
+uv run mcpgw pins diff server__tool --db ./mcpgw.db
+uv run mcpgw pins approve server__tool --db ./mcpgw.db
 ```
 
 ## Layout

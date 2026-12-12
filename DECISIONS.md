@@ -60,3 +60,13 @@ This file records design choices not covered by the specification, pinned depend
 3. **API key token format (`mcpgw_<id>_<secret>`):** `generate_api_key` uses `secrets.token_hex(24)` for `<secret>` (containing no underscores) and `parse_api_key_token` splits with `rsplit("_", 1)` so `<id>` values containing underscores or hyphens remain unambiguous.
 4. **Evidence chain integrity & `ask` handling:** `EvidenceStore.append_sync` assigns contiguous `seq = last_seq + 1` inside `BEGIN IMMEDIATE` and includes `seq` in `record_without_hashes` so editing, deleting, or reordering rows in SQLite is detected by `verify_chain()`, which collects all anomalies (gaps, link mismatches, hash mismatches) and reports `first_bad_seq`. Rules with `decision: ask` are enforced as `deny` (`reason="ask.rule"`, `findings=["ask_not_implemented"]`) until Phase 5.
 5. **YAML line numbers in `PolicyError`:** `parse_policy_text` uses `yaml.compose` to resolve Pydantic `ValidationError` field paths back to 1-based YAML line numbers without injecting synthetic keys into validated dictionaries.
+
+---
+
+## Phase 3
+
+### Decisions & Design Choices
+1. **Pending definition storage in `tool_pins` (`pending_hash`, `pending_json`):** To preserve the previously approved baseline for `mcpgw pins diff` after a rugpull or drift, `tool_pins` keeps `definition_hash`/`definition_json` intact on quarantine and writes the newly observed definition to `pending_hash`/`pending_json`. `mcpgw pins approve` promotes `pending_*` to the pinned baseline and clears the pending fields.
+2. **Quarantine gating vs. Phase 1 `mode: "off"`:** Tool pinning and definition inspection run when `mode != "off"` (`audit` and `enforce`). When `mode == "off"`, pass-through aggregation remains untouched so Phase 1 baseline/pass-through behavior is preserved.
+3. **Quarantine triggers at registration (`tofu` vs `hold` + policy):** Under `first_seen: tofu`, clean tools are pinned (`approved_by="tofu"`) and tools flagged at or above `pins.quarantine_severity` (default `"high"`) or matching a policy `when.definition_severity_gte` `deny`/`quarantine` rule are quarantined immediately. Under `first_seen: hold`, all unseen tools start `quarantined` until approved via `mcpgw pins approve`.
+4. **Definition corpus (`tests/data/definitions/corpus.json`):** Contains 105 benign definitions (60 captured from the 7 official benign fleet servers + 45 synthetic enterprise/utility definitions) and 35 poisoned definitions, partitioned into `dev` and `test` splits. Inspecting real fleet descriptions caught and eliminated a self-referential false positive (`"use this tool"` in `filesystem.read_text_file` and `sequentialthinking`) in `def.cross_tool_exfil`.

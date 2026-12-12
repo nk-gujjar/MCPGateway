@@ -6,12 +6,14 @@ from fnmatch import fnmatchcase
 from typing import Literal
 
 from mcpgw.identity.models import RunContext
+from mcpgw.inspect.models import Severity, severity_gte
 from mcpgw.policy.models import (
     Counters,
     Decision,
     Operation,
     Policy,
     PolicyMatch,
+    PolicyWhen,
 )
 from mcpgw.policy.ratelimit import bucket_take
 
@@ -39,8 +41,59 @@ def matches_rule(match: PolicyMatch, ctx: RunContext, op: Operation) -> bool:
     return not (match.trust_tier is not None and op.trust_tier != match.trust_tier)
 
 
+def matches_when(when: PolicyWhen | None, op: Operation) -> bool:
+    """Return True iff ``when`` conditions hold for ``op``."""
+    if when is None:
+        return True
+    if when.definition_severity_gte is not None:
+        return severity_gte(op.definition_severity, when.definition_severity_gte)
+    return True
+
+
 def _limit_bucket_key(identity: str, limit_id: str) -> str:
     return f"{identity}:{limit_id}"
+
+
+def evaluate_registration_quarantine(
+    policy: Policy,
+    *,
+    server: str,
+    tool: str,
+    trust_tier: str,
+    definition_severity: Severity | None,
+) -> tuple[bool, str | None]:
+    """Check whether any policy rule quarantines/denies a tool based on definition severity."""
+    if definition_severity is None:
+        return False, None
+    tags = resolve_tags(policy, server, tool)
+    op = Operation(
+        method="tools/register",
+        server=server,
+        tool=tool,
+        tags=tags,
+        trust_tier=trust_tier,
+        definition_severity=definition_severity,
+    )
+    dummy_ctx = RunContext(
+        request_id="reg",
+        trace_id="reg",
+        identity="__registration__",
+        groups=frozenset(),
+        run_id=None,
+        binding="none",
+    )
+    for rule in policy.rules:
+        if rule.when is None or rule.when.definition_severity_gte is None:
+            continue
+        if rule.match.group is not None:
+            continue
+        if (
+            matches_rule(rule.match, dummy_ctx, op)
+            and matches_when(rule.when, op)
+            and rule.decision in ("quarantine", "deny")
+        ):
+            return True, rule.id
+    return False, None
 
 
 def evaluate_fast(
@@ -82,20 +135,26 @@ def evaluate_fast(
                     rule_id=limit.id,
                 )
 
-    raw_verdict: Literal["allow", "deny", "ask"] = policy.default_decision
+    raw_verdict: Literal["allow", "deny", "ask", "quarantine"] = policy.default_decision
     raw_reason = "allow.rule" if raw_verdict == "allow" else "deny.default"
     matched_rule_id: str | None = None
+    should_quarantine = False
 
     for rule in policy.rules:
-        if matches_rule(rule.match, ctx, op):
+        if matches_rule(rule.match, ctx, op) and matches_when(rule.when, op):
             matched_rule_id = rule.id
             raw_verdict = rule.decision
             if raw_verdict == "allow":
                 raw_reason = "allow.rule"
             elif raw_verdict == "ask":
                 raw_reason = "ask.rule"
+            elif raw_verdict == "quarantine":
+                raw_reason = "deny.quarantined"
+                should_quarantine = True
             else:
                 raw_reason = "deny.rule"
+                if rule.when is not None and rule.when.definition_severity_gte is not None:
+                    should_quarantine = True
             break
 
     if raw_verdict == "allow":
@@ -108,6 +167,7 @@ def evaluate_fast(
             rule_id=matched_rule_id,
             would_deny=True,
             ask_not_implemented=(raw_verdict == "ask"),
+            should_quarantine=should_quarantine,
         )
 
     if raw_verdict == "ask":
@@ -118,7 +178,12 @@ def evaluate_fast(
             ask_not_implemented=True,
         )
 
-    return Decision(verdict="deny", reason=raw_reason, rule_id=matched_rule_id)
+    return Decision(
+        verdict="deny",
+        reason=raw_reason,
+        rule_id=matched_rule_id,
+        should_quarantine=should_quarantine,
+    )
 
 
 def consume_limits(

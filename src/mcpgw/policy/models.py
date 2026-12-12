@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
+from mcpgw.inspect.models import Severity
+
 
 @dataclass(frozen=True)
 class Operation:
@@ -16,6 +18,7 @@ class Operation:
     tool: str
     tags: frozenset[str] = field(default_factory=frozenset)
     trust_tier: str = "medium"
+    definition_severity: Severity | None = None
 
 
 @dataclass(frozen=True)
@@ -28,6 +31,7 @@ class Decision:
     needs_inspection: bool = False
     would_deny: bool = False
     ask_not_implemented: bool = False
+    should_quarantine: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,12 +75,20 @@ class PolicyMatch:
 
 
 @dataclass(frozen=True)
+class PolicyWhen:
+    """Condition evaluated against inspection and provenance facts."""
+
+    definition_severity_gte: Severity | None = None
+
+
+@dataclass(frozen=True)
 class PolicyRule:
     """Ordered policy rule."""
 
     id: str
     match: PolicyMatch
-    decision: Literal["allow", "deny", "ask"]
+    decision: Literal["allow", "deny", "ask", "quarantine"]
+    when: PolicyWhen | None = None
 
 
 @dataclass(frozen=True)

@@ -20,6 +20,10 @@ rules:
   - id: allow-time
     match: { group: engineers, server: time }
     decision: allow
+  - id: block-quarantined-inspector
+    match: { any: true }
+    when: { definition_severity_gte: high }
+    decision: deny
 limits:
   - id: agents-rate
     match: { group: agents }

@@ -60,7 +60,7 @@ async def test_p2_a_01_unregistered_or_unlisted_tool_denied_and_logged(tmp_path:
 
     store = EvidenceStore(db_path)
     try:
-        rows = store.tail(10)
+        rows = [r for r in store.tail(50) if r.kind == "call"]
         assert len(rows) == 1
         assert rows[0].decision == "deny"
         assert rows[0].reason == "deny.unknown_tool"

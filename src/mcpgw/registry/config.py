@@ -34,6 +34,7 @@ class PinsConfig(BaseModel):
 
     first_seen: Literal["tofu", "hold"] = "tofu"
     refresh_interval_s: float | None = Field(default=None, gt=0)
+    quarantine_severity: Literal["low", "medium", "high", "critical"] | None = "high"
 
 
 class StorageConfig(BaseModel):

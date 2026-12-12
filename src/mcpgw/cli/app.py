@@ -10,8 +10,9 @@ import time
 from pathlib import Path
 
 from mcpgw.edge.gateway import GatewayServer, _resolve_policy_path, _resolve_storage_path
-from mcpgw.evidence.store import EvidenceStore, format_evidence_row
+from mcpgw.evidence.store import EvidenceInput, EvidenceStore, format_evidence_row
 from mcpgw.identity.auth import generate_api_key
+from mcpgw.pins.store import PinStatus, PinStore
 from mcpgw.policy.loader import PolicyError, load_policy
 from mcpgw.registry.config import ConfigError, load_config
 
@@ -98,6 +99,36 @@ def build_parser() -> argparse.ArgumentParser:
     ev_tail.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
     ev_tail.add_argument("-n", "--limit", type=int, default=20, help="Number of rows to print")
     ev_tail.add_argument("--follow", action="store_true", help="Follow new evidence rows")
+
+    pins_parser = subparsers.add_parser("pins", help="Tool definition pin commands")
+    pins_sub = pins_parser.add_subparsers(dest="pins_command", required=True)
+
+    pins_list = pins_sub.add_parser("list", help="List pinned, quarantined, and rejected tools")
+    pins_list.add_argument("--db", type=Path, default=None, help="Path to SQLite DB")
+    pins_list.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+    pins_list.add_argument(
+        "--status",
+        choices=["pinned", "quarantined", "rejected"],
+        default=None,
+        help="Optional status filter",
+    )
+
+    pins_diff = pins_sub.add_parser("diff", help="Show pending definition diff for a tool")
+    pins_diff.add_argument("tool", help="Tool identifier (server__tool, server.tool, or tool)")
+    pins_diff.add_argument("--db", type=Path, default=None, help="Path to SQLite DB")
+    pins_diff.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+
+    pins_approve = pins_sub.add_parser("approve", help="Approve a quarantined or rejected tool")
+    pins_approve.add_argument("tool", help="Tool identifier (server__tool, server.tool, or tool)")
+    pins_approve.add_argument("--by", dest="actor", default="cli", help="Approver identity")
+    pins_approve.add_argument("--db", type=Path, default=None, help="Path to SQLite DB")
+    pins_approve.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+
+    pins_reject = pins_sub.add_parser("reject", help="Reject a tool definition")
+    pins_reject.add_argument("tool", help="Tool identifier (server__tool, server.tool, or tool)")
+    pins_reject.add_argument("--by", dest="actor", default="cli", help="Actor identity")
+    pins_reject.add_argument("--db", type=Path, default=None, help="Path to SQLite DB")
+    pins_reject.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
 
     return parser
 
@@ -239,6 +270,100 @@ def _cmd_evidence_tail(
     return 0
 
 
+def _open_pins_db(db: Path | None, config: Path | None) -> tuple[Path, PinStore] | None:
+    try:
+        db_path = _resolve_db_path(db, config)
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return None
+    if not db_path.is_file():
+        print(f"Pin database not found: {db_path}", file=sys.stderr)
+        return None
+    return db_path, PinStore(db_path)
+
+
+def _cmd_pins_list(db: Path | None, config: Path | None, status: PinStatus | None) -> int:
+    opened = _open_pins_db(db, config)
+    if opened is None:
+        return 1
+    _, pins = opened
+    try:
+        rows = pins.list_pins(status=status)
+        if not rows:
+            print("No tool pins recorded.")
+            return 0
+        for row in rows:
+            sev = row.last_finding_severity or "-"
+            pending = f" pending={row.pending_hash[:12]}" if row.pending_hash else ""
+            print(
+                f"{row.server}__{row.tool}\tstatus={row.status}\thash={row.definition_hash[:12]}"
+                f"\tseverity={sev}{pending}"
+            )
+    finally:
+        pins.close()
+    return 0
+
+
+def _cmd_pins_diff(tool_id: str, db: Path | None, config: Path | None) -> int:
+    opened = _open_pins_db(db, config)
+    if opened is None:
+        return 1
+    _, pins = opened
+    try:
+        server, tool = pins.resolve_tool_identifier(tool_id)
+        print(pins.diff_pin(server, tool))
+    except (KeyError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        pins.close()
+    return 0
+
+
+def _cmd_pins_decide(
+    tool_id: str,
+    *,
+    approve: bool,
+    actor: str,
+    db: Path | None,
+    config: Path | None,
+) -> int:
+    opened = _open_pins_db(db, config)
+    if opened is None:
+        return 1
+    db_path, pins = opened
+    evidence = EvidenceStore(db_path)
+    try:
+        server, tool = pins.resolve_tool_identifier(tool_id)
+        if approve:
+            rec = pins.approve(server, tool, actor=actor)
+            reason = "pin.approved"
+            decision = "allow"
+        else:
+            rec = pins.reject(server, tool, actor=actor)
+            reason = "pin.rejected"
+            decision = "deny"
+        evidence.append_sync(
+            EvidenceInput(
+                kind="admin",
+                identity=actor,
+                server=server,
+                tool=tool,
+                findings=[rec.last_finding_severity] if rec.last_finding_severity else None,
+                decision=decision,
+                reason=reason,
+            )
+        )
+        print(f"{server}__{tool}: {rec.status} (hash={rec.definition_hash[:12]}, by={actor})")
+    except (KeyError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        pins.close()
+        evidence.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the mcpgw CLI and return an exit status code."""
     parser = build_parser()
@@ -263,6 +388,27 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_evidence_verify(args.db, args.config)
         if args.evidence_command == "tail":
             return _cmd_evidence_tail(args.db, args.config, args.limit, args.follow)
+    if args.command == "pins":
+        if args.pins_command == "list":
+            return _cmd_pins_list(args.db, args.config, args.status)
+        if args.pins_command == "diff":
+            return _cmd_pins_diff(args.tool, args.db, args.config)
+        if args.pins_command == "approve":
+            return _cmd_pins_decide(
+                args.tool,
+                approve=True,
+                actor=args.actor,
+                db=args.db,
+                config=args.config,
+            )
+        if args.pins_command == "reject":
+            return _cmd_pins_decide(
+                args.tool,
+                approve=False,
+                actor=args.actor,
+                db=args.db,
+                config=args.config,
+            )
 
     parser.error(f"Unknown command: {args.command}")
     return 2

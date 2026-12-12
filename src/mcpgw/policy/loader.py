@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from mcpgw.policy.models import LimitRule, Policy, PolicyMatch, PolicyRule
+from mcpgw.inspect.models import Severity
+from mcpgw.policy.models import LimitRule, Policy, PolicyMatch, PolicyRule, PolicyWhen
 
 
 class PolicyError(ValueError):
@@ -62,6 +63,18 @@ class PolicyMatchModel(BaseModel):
         )
 
 
+class PolicyWhenModel(BaseModel):
+    """Conditional clause evaluated against inspector or provenance attributes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    definition_severity_gte: Severity | None = None
+
+    def to_when(self) -> PolicyWhen:
+        """Convert to immutable PolicyWhen dataclass."""
+        return PolicyWhen(definition_severity_gte=self.definition_severity_gte)
+
+
 class PolicyRuleModel(BaseModel):
     """Single policy rule in policy.yaml."""
 
@@ -69,8 +82,8 @@ class PolicyRuleModel(BaseModel):
 
     id: str
     match: PolicyMatchModel
-    when: dict[str, Any] | None = None
-    decision: Literal["allow", "deny", "ask"]
+    when: PolicyWhenModel | None = None
+    decision: Literal["allow", "deny", "ask", "quarantine"]
 
 
 class LimitRuleModel(BaseModel):
@@ -183,7 +196,13 @@ def parse_policy_text(raw_text: str, *, source_name: str = "<policy>") -> Policy
         raise PolicyError(f"Invalid policy in {source_name}: {'; '.join(details)}") from exc
 
     rules = tuple(
-        PolicyRule(id=r.id, match=r.match.to_match(), decision=r.decision) for r in model.rules
+        PolicyRule(
+            id=r.id,
+            match=r.match.to_match(),
+            decision=r.decision,
+            when=r.when.to_when() if r.when is not None else None,
+        )
+        for r in model.rules
     )
     tags = tuple((pattern, frozenset(tag_list)) for pattern, tag_list in model.tags.items())
     limits = tuple(

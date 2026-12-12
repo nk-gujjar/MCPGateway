@@ -27,7 +27,15 @@ from mcpgw.evidence.canonical import hash_arguments
 from mcpgw.evidence.store import EvidenceInput, EvidenceStore
 from mcpgw.identity.auth import Authenticator, build_run_context
 from mcpgw.identity.models import IdentityRecord, RunContext
-from mcpgw.policy.engine import consume_limits, evaluate_fast, resolve_tags
+from mcpgw.inspect.definition import inspect_definition, max_severity
+from mcpgw.inspect.models import Severity
+from mcpgw.pins.store import PinStore
+from mcpgw.policy.engine import (
+    consume_limits,
+    evaluate_fast,
+    evaluate_registration_quarantine,
+    resolve_tags,
+)
 from mcpgw.policy.loader import load_policy
 from mcpgw.policy.models import Counters, Decision, Operation, Policy
 from mcpgw.registry.config import GatewayConfig, ServerConfig
@@ -125,6 +133,7 @@ class GatewayServer:
         *,
         policy: Policy | None = None,
         evidence: EvidenceStore | None = None,
+        pins: PinStore | None = None,
         config_dir: Path | None = None,
         cwd: Path | None = None,
     ) -> None:
@@ -142,12 +151,11 @@ class GatewayServer:
         else:
             self.policy = Policy(version=1, policy_version="0" * 12, default_decision="deny")
 
+        resolved_storage = _resolve_storage_path(config.storage.url, config_dir)
         self._owns_evidence = evidence is None
-        self.evidence = (
-            evidence
-            if evidence is not None
-            else EvidenceStore(_resolve_storage_path(config.storage.url, config_dir))
-        )
+        self.evidence = evidence if evidence is not None else EvidenceStore(resolved_storage)
+        self._owns_pins = pins is None
+        self.pins = pins if pins is not None else PinStore(resolved_storage)
 
         upstreams = {
             server_cfg.alias: create_upstream(server_cfg, cwd=cwd) for server_cfg in config.servers
@@ -155,10 +163,11 @@ class GatewayServer:
         self.registry = UpstreamRegistry(
             upstreams,
             on_catalog_changed=self._broadcast_tools_changed,
+            on_tools_observed=self._reconcile_pins,
         )
         self.server: Server[None] = Server(
             "mcpgw",
-            version="0.2.0",
+            version="0.3.0",
             on_list_tools=self._on_list_tools,
             on_call_tool=self._on_call_tool,
             on_list_resources=self._on_list_resources,
@@ -213,6 +222,74 @@ class GatewayServer:
             except Exception as exc:
                 logger.debug("Failed sending tools/list_changed to session: %s", exc)
 
+    async def _reconcile_pins(self, tools_by_alias: dict[str, list[types.Tool]]) -> bool:
+        """Inspect and reconcile upstream tool definitions against the pin store."""
+        if self.config.mode == "off":
+            return False
+
+        pins_cfg = self.config.pins
+        first_seen_mode = pins_cfg.first_seen if pins_cfg is not None else "tofu"
+        quarantine_sev = pins_cfg.quarantine_severity if pins_cfg is not None else "high"
+        policy_ver = self.policy.policy_version
+        state_changed = False
+
+        for alias in sorted(tools_by_alias):
+            server_cfg = self._server_configs.get(alias)
+            trust_tier = server_cfg.trust_tier if server_cfg is not None else "medium"
+            for tool in tools_by_alias[alias]:
+                findings = inspect_definition(tool)
+                max_sev = max_severity(findings)
+                pol_quarantine, pol_rule_id = evaluate_registration_quarantine(
+                    self.policy,
+                    server=alias,
+                    tool=tool.name,
+                    trust_tier=trust_tier,
+                    definition_severity=max_sev,
+                )
+                res = self.pins.reconcile(
+                    alias,
+                    tool,
+                    first_seen_mode=first_seen_mode,
+                    finding_severity=max_sev,
+                    quarantine_severity=quarantine_sev,
+                    force_quarantine=pol_quarantine,
+                )
+                if res.action in ("pinned_new", "quarantined_new", "quarantined_changed"):
+                    state_changed = True
+                    finding_ids = [f"{f.severity}:{f.rule_id}" for f in findings] or None
+                    if res.action == "pinned_new":
+                        decision_str = "allow"
+                        reason_str = "pin.tofu"
+                    elif res.action == "quarantined_new":
+                        decision_str = "quarantine"
+                        reason_str = (
+                            "pin.quarantined_inspector" if max_sev is not None else "pin.hold"
+                        )
+                    else:
+                        decision_str = "quarantine"
+                        reason_str = "deny.pin_mismatch"
+                        logger.warning(
+                            "Quarantined changed tool %s__%s:\n%s",
+                            alias,
+                            tool.name,
+                            res.diff_text or "",
+                        )
+                    await self.evidence.append(
+                        EvidenceInput(
+                            kind="refresh",
+                            identity="system",
+                            server=alias,
+                            tool=tool.name,
+                            findings=finding_ids,
+                            decision=decision_str,
+                            reason=reason_str,
+                            rule_id=pol_rule_id,
+                            policy_version=policy_ver,
+                            mode=self.config.mode,
+                        )
+                    )
+        return state_changed
+
     async def _on_list_tools(
         self,
         ctx: ServerRequestContext[None],
@@ -230,15 +307,21 @@ class GatewayServer:
             if resolved is None:
                 continue
             alias, original_tool = resolved
+            pin = self.pins.get_pin(alias, original_tool)
+            if self.config.mode == "enforce" and pin is not None and pin.status != "pinned":
+                continue
+
             server_cfg = self._server_configs.get(alias)
             trust_tier = server_cfg.trust_tier if server_cfg is not None else "medium"
             tags = resolve_tags(self.policy, alias, original_tool)
+            def_sev = cast(Severity | None, pin.last_finding_severity if pin else None)
             op = Operation(
                 method="tools/list",
                 server=alias,
                 tool=original_tool,
                 tags=tags,
                 trust_tier=trust_tier,
+                definition_severity=def_sev,
             )
             decision = evaluate_fast(
                 self.policy,
@@ -339,16 +422,39 @@ class GatewayServer:
             return _error_result("[mcpgw] error: error.upstream_unavailable")
 
         decision: Decision | None = None
+        pin_would_deny = False
         if mode != "off":
+            pin = self.pins.get_pin(alias, original_tool)
+            if pin is not None and pin.status != "pinned":
+                if mode == "enforce":
+                    await self._record_call(
+                        run_ctx=run_ctx,
+                        server=alias,
+                        tool=original_tool,
+                        args_hash=args_hash,
+                        findings=[f"pin_status:{pin.status}"],
+                        decision="deny",
+                        reason="deny.pin_mismatch",
+                        rule_id=None,
+                        policy_version=policy_ver,
+                        mode=mode,
+                        would_deny=False,
+                        start_time=t0,
+                    )
+                    return _error_result("[mcpgw] deny: deny.pin_mismatch")
+                pin_would_deny = True
+
             server_cfg = self._server_configs.get(alias)
             trust_tier = server_cfg.trust_tier if server_cfg is not None else "medium"
             tags = resolve_tags(self.policy, alias, original_tool)
+            def_sev = cast(Severity | None, pin.last_finding_severity if pin else None)
             op = Operation(
                 method="tools/call",
                 server=alias,
                 tool=original_tool,
                 tags=tags,
                 trust_tier=trust_tier,
+                definition_severity=def_sev,
             )
             now = time.monotonic()
             decision = evaluate_fast(
@@ -391,7 +497,7 @@ class GatewayServer:
             else None
         )
         rule_id = decision.rule_id if decision is not None else None
-        would_deny = decision.would_deny if decision is not None else False
+        would_deny = (decision.would_deny if decision is not None else False) or pin_would_deny
         try:
             result = await upstream.call_tool(
                 original_tool,
@@ -507,6 +613,8 @@ class GatewayServer:
             await self.registry.close_all()
             if self._owns_evidence:
                 self.evidence.close()
+            if self._owns_pins:
+                self.pins.close()
 
     def build_http_app(self, *, host: str = "127.0.0.1") -> Any:
         """Build the Starlette Streamable HTTP app with Bearer auth middleware."""

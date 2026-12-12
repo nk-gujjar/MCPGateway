@@ -42,9 +42,11 @@ class UpstreamRegistry:
         upstreams: Mapping[str, UpstreamLike],
         *,
         on_catalog_changed: Callable[[], Awaitable[None]] | None = None,
+        on_tools_observed: Callable[[dict[str, list[types.Tool]]], Awaitable[bool]] | None = None,
     ) -> None:
         self._upstreams: dict[str, UpstreamLike] = dict(upstreams)
         self._on_catalog_changed = on_catalog_changed
+        self._on_tools_observed = on_tools_observed
         self._catalog = ToolCatalog(tools=(), reverse_map={})
         self._refresh_lock = asyncio.Lock()
 
@@ -113,7 +115,10 @@ class UpstreamRegistry:
             await asyncio.gather(*(_fetch_one(alias, u) for alias, u in self._upstreams.items()))
 
             new_catalog = build_catalog(tools_by_alias)
-            changed = new_catalog != self._catalog
+            observed_changed = False
+            if self._on_tools_observed is not None:
+                observed_changed = await self._on_tools_observed(tools_by_alias)
+            changed = (new_catalog != self._catalog) or observed_changed
             self._catalog = new_catalog
 
         if ((changed and notify_on_change) or force_notify) and (
