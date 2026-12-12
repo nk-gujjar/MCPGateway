@@ -31,6 +31,8 @@ _RESTART_WINDOW_S = 600.0
 _MAX_RESTARTS_IN_WINDOW = 5
 _INITIAL_BACKOFF_S = 0.5
 _MAX_BACKOFF_S = 30.0
+# Allow enough budget for subprocess/TLS startup even when per-call timeout_s is small.
+_MIN_INIT_TIMEOUT_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -354,7 +356,10 @@ class StdioUpstream(_BaseUpstream):
                     message_handler=_message_handler,
                 ) as session,
             ):
-                await asyncio.wait_for(session.initialize(), timeout=self.config.timeout_s)
+                await asyncio.wait_for(
+                    session.initialize(),
+                    timeout=max(self.config.timeout_s, _MIN_INIT_TIMEOUT_S),
+                )
                 self._session = session
                 self._healthy = True
                 self._detail = "connected"
@@ -408,7 +413,10 @@ class HttpUpstream(_BaseUpstream):
                     message_handler=_message_handler,
                 )
             )
-            await asyncio.wait_for(session.initialize(), timeout=self.config.timeout_s)
+            await asyncio.wait_for(
+                session.initialize(),
+                timeout=max(self.config.timeout_s, _MIN_INIT_TIMEOUT_S),
+            )
             self._session = session
             self._healthy = True
             self._detail = "connected"

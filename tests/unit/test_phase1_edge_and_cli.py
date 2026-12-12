@@ -295,13 +295,13 @@ async def test_stdio_upstream_in_process_lifecycle_and_errors() -> None:
                 "--hang-rate",
                 "1.0",
             ],
-            timeout_s=0.4,
+            timeout_s=5.0,
         )
     )
     await flaky.start()
     try:
         with pytest.raises(UpstreamTimeout):
-            await flaky.call_tool("ping", {})
+            await flaky.call_tool("ping", {}, timeout=0.4)
     finally:
         await flaky.close()
 
