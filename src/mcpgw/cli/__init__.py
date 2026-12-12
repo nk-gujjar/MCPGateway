@@ -1,6 +1,12 @@
-"""mcpgw CLI package (implemented in Phase 1)."""
+"""mcpgw CLI package."""
 
+from __future__ import annotations
 
-def main() -> None:
-    """CLI entrypoint placeholder."""
-    raise NotImplementedError("mcpgw CLI is not implemented in Phase 0; starts in Phase 1.")
+import sys
+
+from mcpgw.cli.app import build_parser, main
+
+__all__ = ["build_parser", "main"]
+
+if __name__ == "__main__":
+    sys.exit(main())

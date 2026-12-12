@@ -24,5 +24,28 @@ This file records design choices not covered by the specification, pinned depend
    - `types.ServerNotification` is a Python union type rather than a `RootModel` with `.root`, so handlers check `isinstance(message, types.ToolListChangedNotification)` directly.
 3. **`DirectFleetClient` task-scoped lifecycle (`tests/harness.py`):** Because `mcp.client.stdio.stdio_client` and `streamable_http_client` manage `anyio` task groups/cancel scopes that must be entered and exited in the same asyncio task, `DirectFleetClient.connect()` owns an `AsyncExitStack` inside a dedicated background `asyncio.Task` so `pytest-asyncio` fixture teardowns can close clients cleanly from any task. Loopback HTTP tests pass `trust_env=False` to `httpx`/`httpx2` so ambient `HTTP_PROXY`/`HTTPS_PROXY` environment variables do not intercept `127.0.0.1` traffic.
 4. **Deviations from Phase 0 spec:**
-   - `GatewayHarness.__aenter__` and `GatewayHarness.restart` raise `NotImplementedError` as permitted by `PHASE-0-scaffold-and-test-fleet.md`.
-   - `pyproject.toml` includes `[tool.mypy.overrides]` for `mcpgw.policy.*` and `mcpgw.provenance.*` ahead of Phase 2/4 submodule creation (emitting only a harmless `mypy` unused-section note in Phase 0).
+   - `GatewayHarness.__aenter__` and `GatewayHarness.restart` raised `NotImplementedError` in Phase 0 as permitted by `PHASE-0-scaffold-and-test-fleet.md` (implemented in Phase 1).
+   - `pyproject.toml` includes `[tool.mypy.overrides]` for `mcpgw.policy.*` and `mcpgw.provenance.*` ahead of Phase 2/4 submodule creation (emitting only a harmless `mypy` unused-section note in Phases 0–1).
+
+---
+
+## Phase 1
+
+### T1.6 SDK (`mcp==2.3.0`) & `2026-07-28` Spec Findings
+1. **Protocol eras & version constants:** `mcp.types.LATEST_PROTOCOL_VERSION` is `"2026-07-28"` (`DEFAULT_NEGOTIATED_VERSION` is `"2025-03-26"`). `mcp.server.lowlevel.server.Server` runs a dual-era loop (`serve_dual_era_loop`) supporting both handshake-era sessions (`2025-03-26` / `2025-11-25`) and `2026-07-28` stateless/modern envelope requests (`mcp.server._streamable_http_modern`). By default `mcp.client.session.ClientSession` negotiates `"2025-11-25"`.
+2. **Transports supported by the SDK:**
+   - `stdio` (`mcp.server.stdio.stdio_server`, `mcp.client.stdio.stdio_client`).
+   - Streamable HTTP (`Server.streamable_http_app` + `StreamableHTTPSessionManager`, supporting stateful SSE/JSON responses or `stateless_http=True`, and `mcp.client.streamable_http.streamable_http_client`).
+   - Legacy SSE (`sse_app`, deprecated in favor of Streamable HTTP).
+3. **2026-07-28 required headers & request envelope (`_streamable_http_modern.classify_inbound_request`):**
+   - `params._meta` must carry `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` (`io.modelcontextprotocol/clientInfo` is optional).
+   - HTTP headers must match the body: `MCP-Protocol-Version` (matching envelope version), `Mcp-Method` (matching JSON-RPC `method`), and `Mcp-Name` (for name-bearing methods such as `tools/call`), else `HEADER_MISMATCH (-32020)`.
+   - `Mcp-Param-*` headers are validated against arguments annotated with `x-mcp-header` (`validate_mcp_param_headers`).
+4. **Known SDK gaps & downstream phase dependencies:**
+   - **Notifications in `2026-07-28`:** `Server.get_capabilities` only advertises `tools.listChanged = True` under `2026-07-28` when a `subscriptions/listen` handler (`InMemorySubscriptionBus` + `ListenHandler`) is registered. Phase 1 uses `NotificationOptions(tools_changed=True)` + `ServerSession.send_tool_list_changed()`, which works for handshake-era clients (`2025-11-25`, including `ClientSession` and `mcp-remote`); `2026-07-28` clients will need `ListenHandler` wired if push updates are required there.
+   - **Phase 2 dependency (Identity & Fast-Path Policy):** Inbound HTTP headers (`Authorization`, `X-MCPGW-Run-Id`) are available via `ServerRequestContext.request` (`starlette.requests.Request` in HTTP mode) and `_meta` (`_meta["mcpgw/run_id"]`) is available via `ctx.meta` / `params.meta` in both stdio and HTTP modes.
+   - **Phase 4 dependency (Provenance & Inspectors):** Tool arguments (`params.arguments`) and `CallToolResult` (`content`, `structured_content`, `is_error`, `meta`) are directly accessible in `GatewayServer._on_call_tool` and `_BaseUpstream.call_tool`. If `2026-07-28` `x-mcp-header` tools are proxied later, the gateway must ensure `Mcp-Param-*` headers stay synchronized with inspected/rewritten arguments.
+
+### Phase 1 Design Choices
+- **Upstream `tools/list_changed` forwarding:** `@modelcontextprotocol/server-everything@2.4.1`'s `trigger-list-changed` (`{"list": "tools"}`) emits `notifications/tools/list_changed` without altering its 16 tool definitions. To ensure clients receive `tools/list_changed` when an upstream explicitly emits it (`P1-I-06`), `UpstreamRegistry` forwards `tools/list_changed` whenever an upstream sends the notification (while periodic `refresh_interval_s` polling only notifies when the merged catalog actually changes).
+- **`GatewayConfig` schema:** Allows optional `storage`, `identities`, `policy_file`, `pins`, `runs`, `failure_modes` blocks (matching `docs/ARCHITECTURE.md` section 7.1) with `extra="forbid"` at both top-level and `ServerConfig` level so unknown keys always fail `validate-config`.

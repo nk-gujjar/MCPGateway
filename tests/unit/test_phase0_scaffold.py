@@ -26,19 +26,19 @@ REAL_SECRET_PATTERNS = [
 ]
 
 
-def test_package_and_cli_stub() -> None:
+def test_package_and_cli_validate_missing(tmp_path: Path) -> None:
     assert mcpgw.__version__ == "0.0.1"
-    with pytest.raises(NotImplementedError, match="Phase 1"):
-        cli_main()
+    exit_code = cli_main(["validate-config", "--config", str(tmp_path / "missing.yaml")])
+    assert exit_code == 1
 
 
-async def test_gateway_harness_phase0_stub(tmp_path: Path) -> None:
-    harness = GatewayHarness(tmp_path / "gateway.yaml", transport="stdio")
-    with pytest.raises(NotImplementedError, match="Phase 1"):
-        async with harness:
-            pass
-    with pytest.raises(NotImplementedError, match="Phase 1"):
-        await harness.restart()
+async def test_gateway_harness_properties(tmp_path: Path) -> None:
+    cfg = tmp_path / "gateway.yaml"
+    harness = GatewayHarness(cfg, transport="stdio")
+    assert harness.config_path == cfg
+    assert harness.transport == "stdio"
+    assert harness.client is None
+    assert harness.logs == []
 
 
 def test_benign_versions_lock_and_commands() -> None:

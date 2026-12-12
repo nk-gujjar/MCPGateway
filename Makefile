@@ -27,3 +27,6 @@ fleet-up:
 
 bench:
 	$(UV) run python bench/baseline.py
+
+bench-p1:
+	$(UV) run python bench/phase1.py

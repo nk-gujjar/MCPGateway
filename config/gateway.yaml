@@ -1,0 +1,21 @@
+version: 1
+mode: "off"
+listen:
+  host: 127.0.0.1
+  port: 8787
+servers:
+  - alias: fs
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem@2.4.2", "./testfleet/sandbox"]
+    trust_tier: high
+  - alias: time
+    transport: stdio
+    command: uvx
+    args: ["mcp-server-time==2026.12.5"]
+    trust_tier: high
+  - alias: memory
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-memory@2.2.3"]
+    trust_tier: medium
