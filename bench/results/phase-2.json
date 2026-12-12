@@ -1,0 +1,67 @@
+{
+  "phase": 2,
+  "generated_at": "2026-12-12T09:36:57.040314+00:00",
+  "iterations_per_tool": 200,
+  "versions": {
+    "mcpgw": "0.0.1",
+    "mcp": "2.3.0"
+  },
+  "fast_path_eval": {
+    "iterations": 10000,
+    "p50_ms": 0.003,
+    "p95_ms": 0.0034,
+    "p99_ms": 0.0121
+  },
+  "evidence_write": {
+    "records": 1000,
+    "p50_ms": 0.1177,
+    "p95_ms": 0.5564,
+    "db_bytes_per_1000": 270336
+  },
+  "transports": {
+    "stdio": {
+      "tools": {
+        "time.get_current_time": {
+          "iterations": 200,
+          "p50_ms": 2.2175,
+          "p95_ms": 2.5991,
+          "min_ms": 2.0172,
+          "max_ms": 3.5977,
+          "delta_vs_phase1_p50_ms": 0.1466,
+          "delta_vs_phase1_p95_ms": 0.1142
+        },
+        "filesystem.read_file": {
+          "iterations": 200,
+          "p50_ms": 1.3277,
+          "p95_ms": 2.2122,
+          "min_ms": 1.1484,
+          "max_ms": 7.9712,
+          "delta_vs_phase1_p50_ms": 0.1023,
+          "delta_vs_phase1_p95_ms": 0.7424
+        }
+      }
+    },
+    "http": {
+      "tools": {
+        "time.get_current_time": {
+          "iterations": 200,
+          "p50_ms": 3.2441,
+          "p95_ms": 3.9809,
+          "min_ms": 2.824,
+          "max_ms": 28.763,
+          "delta_vs_phase1_p50_ms": 0.2625,
+          "delta_vs_phase1_p95_ms": 0.7211
+        },
+        "filesystem.read_file": {
+          "iterations": 200,
+          "p50_ms": 2.1646,
+          "p95_ms": 2.8963,
+          "min_ms": 1.9211,
+          "max_ms": 12.035,
+          "delta_vs_phase1_p50_ms": 0.0297,
+          "delta_vs_phase1_p95_ms": 0.3603
+        }
+      }
+    }
+  }
+}

@@ -1,15 +1,17 @@
-"""Gateway MCP server aggregating configured upstreams over stdio or Streamable HTTP."""
+"""Gateway MCP server aggregating upstreams with identity, policy, and evidence."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import time
 import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import uvicorn
 from mcp import types
@@ -17,10 +19,18 @@ from mcp.server import NotificationOptions, Server
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
 from mcp.server.stdio import stdio_server
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mcpgw.edge.errors import UpstreamError, UpstreamTimeout, UpstreamUnavailable
 from mcpgw.edge.upstream import create_upstream
-from mcpgw.registry.config import GatewayConfig
+from mcpgw.evidence.canonical import hash_arguments
+from mcpgw.evidence.store import EvidenceInput, EvidenceStore
+from mcpgw.identity.auth import Authenticator, build_run_context
+from mcpgw.identity.models import IdentityRecord, RunContext
+from mcpgw.policy.engine import consume_limits, evaluate_fast, resolve_tags
+from mcpgw.policy.loader import load_policy
+from mcpgw.policy.models import Counters, Decision, Operation, Policy
+from mcpgw.registry.config import GatewayConfig, ServerConfig
 from mcpgw.registry.registry import UpstreamRegistry
 
 logger = logging.getLogger("mcpgw.gateway")
@@ -33,12 +43,112 @@ def _error_result(text: str) -> types.CallToolResult:
     )
 
 
-class GatewayServer:
-    """Pass-through aggregating MCP gateway server (Phase 1)."""
+def _format_denial(decision: Decision) -> str:
+    if decision.rule_id:
+        return f"[mcpgw] {decision.verdict}: {decision.reason} (rule {decision.rule_id})"
+    return f"[mcpgw] {decision.verdict}: {decision.reason}"
 
-    def __init__(self, config: GatewayConfig, *, cwd: Path | None = None) -> None:
+
+class _BearerAuthMiddleware:
+    """Pure ASGI middleware enforcing Bearer API key auth on HTTP /mcp requests."""
+
+    def __init__(self, app: ASGIApp, gateway: GatewayServer) -> None:
+        self.app = app
+        self.gateway = gateway
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not self.gateway.requires_http_auth:
+            await self.app(scope, receive, send)
+            return
+
+        auth_header: str | None = None
+        for name_bytes, value_bytes in scope.get("headers", ()):
+            if name_bytes.lower() == b"authorization":
+                auth_header = value_bytes.decode("latin-1")
+                break
+
+        identity = self.gateway.authenticator.authenticate_bearer(auth_header)
+        if identity is None:
+            await self.gateway.record_auth_failure()
+            body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "error": {"code": -32001, "message": "Unauthorized: deny.auth"},
+                    "id": None,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", b"Bearer"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        scope["mcpgw_identity"] = identity
+        await self.app(scope, receive, send)
+
+
+def _resolve_policy_path(raw_path: str, config_dir: Path | None) -> Path:
+    candidate = Path(raw_path)
+    if candidate.is_absolute() or candidate.exists() or config_dir is None:
+        return candidate
+    rel = config_dir / candidate
+    if rel.exists():
+        return rel
+    return candidate
+
+
+def _resolve_storage_path(raw_url: str, config_dir: Path | None) -> str:
+    if raw_url.startswith("sqlite:///"):
+        raw_path = raw_url[len("sqlite:///") :]
+        p = Path(raw_path)
+        if not p.is_absolute() and config_dir is not None:
+            return str(config_dir / p)
+        return str(p)
+    return raw_url
+
+
+class GatewayServer:
+    """Aggregating MCP gateway server with identity, policy, and evidence."""
+
+    def __init__(
+        self,
+        config: GatewayConfig,
+        *,
+        policy: Policy | None = None,
+        evidence: EvidenceStore | None = None,
+        config_dir: Path | None = None,
+        cwd: Path | None = None,
+    ) -> None:
         self.config = config
         self._connections: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._server_configs: dict[str, ServerConfig] = {s.alias: s for s in config.servers}
+        self.authenticator = Authenticator(config.identities)
+        self._counters = Counters()
+        self._transport_mode: Literal["stdio", "http"] = "stdio"
+
+        if policy is not None:
+            self.policy = policy
+        elif config.policy_file:
+            self.policy = load_policy(_resolve_policy_path(config.policy_file, config_dir))
+        else:
+            self.policy = Policy(version=1, policy_version="0" * 12, default_decision="deny")
+
+        self._owns_evidence = evidence is None
+        self.evidence = (
+            evidence
+            if evidence is not None
+            else EvidenceStore(_resolve_storage_path(config.storage.url, config_dir))
+        )
+
         upstreams = {
             server_cfg.alias: create_upstream(server_cfg, cwd=cwd) for server_cfg in config.servers
         }
@@ -48,7 +158,7 @@ class GatewayServer:
         )
         self.server: Server[None] = Server(
             "mcpgw",
-            version="0.1.0",
+            version="0.2.0",
             on_list_tools=self._on_list_tools,
             on_call_tool=self._on_call_tool,
             on_list_resources=self._on_list_resources,
@@ -56,10 +166,44 @@ class GatewayServer:
         )
         self._refresh_task: asyncio.Task[None] | None = None
 
+    @property
+    def requires_http_auth(self) -> bool:
+        """Return True when HTTP requests require Bearer API key authentication."""
+        return self.authenticator.has_api_keys or self.config.mode != "off"
+
+    async def record_auth_failure(self) -> None:
+        """Append an anonymous deny.auth evidence record without logging any secrets."""
+        await self.evidence.append(
+            EvidenceInput(
+                kind="call",
+                identity="anonymous",
+                decision="deny",
+                reason="deny.auth",
+                policy_version=None if self.config.mode == "off" else self.policy.policy_version,
+                mode=self.config.mode,
+            )
+        )
+
     def _track_session(self, ctx: ServerRequestContext[None]) -> None:
         conn = getattr(ctx.session, "_connection", None)
         if conn is not None:
             self._connections.add(conn)
+
+    def _resolve_context(self, ctx: ServerRequestContext[None]) -> RunContext:
+        identity: IdentityRecord
+        if ctx.request is not None and hasattr(ctx.request, "scope"):
+            scope_ident = ctx.request.scope.get("mcpgw_identity")
+            if isinstance(scope_ident, IdentityRecord):
+                identity = scope_ident
+            elif self.requires_http_auth:
+                identity = IdentityRecord(id="anonymous", groups=frozenset(), auth_type="api_key")
+            else:
+                identity = self.authenticator.resolve_stdio_identity()
+        else:
+            identity = self.authenticator.resolve_stdio_identity()
+
+        req_id = str(ctx.request_id) if ctx.request_id is not None else None
+        return build_run_context(identity, request_id=req_id)
 
     async def _broadcast_tools_changed(self) -> None:
         for conn in list(self._connections):
@@ -75,37 +219,248 @@ class GatewayServer:
         params: types.PaginatedRequestParams | None,
     ) -> types.ListToolsResult:
         self._track_session(ctx)
-        return types.ListToolsResult(tools=list(self.registry.catalog.tools))
+        all_tools = list(self.registry.catalog.tools)
+        if self.config.mode == "off":
+            return types.ListToolsResult(tools=all_tools)
+
+        run_ctx = self._resolve_context(ctx)
+        visible: list[types.Tool] = []
+        for tool in all_tools:
+            resolved = self.registry.resolve(tool.name)
+            if resolved is None:
+                continue
+            alias, original_tool = resolved
+            server_cfg = self._server_configs.get(alias)
+            trust_tier = server_cfg.trust_tier if server_cfg is not None else "medium"
+            tags = resolve_tags(self.policy, alias, original_tool)
+            op = Operation(
+                method="tools/list",
+                server=alias,
+                tool=original_tool,
+                tags=tags,
+                trust_tier=trust_tier,
+            )
+            decision = evaluate_fast(
+                self.policy,
+                run_ctx,
+                op,
+                mode=self.config.mode,
+            )
+            if decision.verdict == "allow":
+                visible.append(tool)
+        return types.ListToolsResult(tools=visible)
+
+    async def _record_call(
+        self,
+        *,
+        run_ctx: RunContext,
+        server: str | None,
+        tool: str | None,
+        args_hash: str,
+        findings: list[str] | None,
+        decision: str | None,
+        reason: str | None,
+        rule_id: str | None,
+        policy_version: str | None,
+        mode: str,
+        would_deny: bool,
+        start_time: float,
+    ) -> None:
+        latency_ms = (time.perf_counter() - start_time) * 1000.0
+        await self.evidence.append(
+            EvidenceInput(
+                kind="call",
+                request_id=run_ctx.request_id,
+                run_id=run_ctx.run_id,
+                binding=run_ctx.binding,
+                identity=run_ctx.identity,
+                server=server,
+                tool=tool,
+                args_hash=args_hash,
+                findings=findings,
+                decision=decision,
+                reason=reason,
+                rule_id=rule_id,
+                policy_version=policy_version,
+                mode=mode,
+                would_deny=would_deny,
+                latency_ms=latency_ms,
+            )
+        )
 
     async def _on_call_tool(
         self,
         ctx: ServerRequestContext[None],
         params: types.CallToolRequestParams,
     ) -> types.CallToolResult:
+        t0 = time.perf_counter()
         self._track_session(ctx)
+        run_ctx = self._resolve_context(ctx)
+        arguments = dict(params.arguments or {})
+        args_hash = hash_arguments(arguments)
+        mode = self.config.mode
+        policy_ver = None if mode == "off" else self.policy.policy_version
+
         resolved = self.registry.resolve(params.name)
         if resolved is None:
+            await self._record_call(
+                run_ctx=run_ctx,
+                server=None,
+                tool=params.name,
+                args_hash=args_hash,
+                findings=None,
+                decision="deny",
+                reason="deny.unknown_tool",
+                rule_id=None,
+                policy_version=policy_ver,
+                mode=mode,
+                would_deny=False,
+                start_time=t0,
+            )
             return _error_result("[mcpgw] deny: deny.unknown_tool")
 
         alias, original_tool = resolved
         upstream = self.registry.upstreams.get(alias)
         if upstream is None:
+            await self._record_call(
+                run_ctx=run_ctx,
+                server=alias,
+                tool=original_tool,
+                args_hash=args_hash,
+                findings=None,
+                decision="error",
+                reason="error.upstream_unavailable",
+                rule_id=None,
+                policy_version=policy_ver,
+                mode=mode,
+                would_deny=False,
+                start_time=t0,
+            )
             return _error_result("[mcpgw] error: error.upstream_unavailable")
 
+        decision: Decision | None = None
+        if mode != "off":
+            server_cfg = self._server_configs.get(alias)
+            trust_tier = server_cfg.trust_tier if server_cfg is not None else "medium"
+            tags = resolve_tags(self.policy, alias, original_tool)
+            op = Operation(
+                method="tools/call",
+                server=alias,
+                tool=original_tool,
+                tags=tags,
+                trust_tier=trust_tier,
+            )
+            now = time.monotonic()
+            decision = evaluate_fast(
+                self.policy,
+                run_ctx,
+                op,
+                self._counters,
+                mode=mode,
+                now=now,
+            )
+            self._counters = consume_limits(
+                self.policy,
+                run_ctx,
+                op,
+                self._counters,
+                now=now,
+            )
+            if decision.verdict != "allow":
+                findings = ["ask_not_implemented"] if decision.ask_not_implemented else None
+                await self._record_call(
+                    run_ctx=run_ctx,
+                    server=alias,
+                    tool=original_tool,
+                    args_hash=args_hash,
+                    findings=findings,
+                    decision="deny",
+                    reason=decision.reason,
+                    rule_id=decision.rule_id,
+                    policy_version=policy_ver,
+                    mode=mode,
+                    would_deny=False,
+                    start_time=t0,
+                )
+                return _error_result(_format_denial(decision))
+
         meta_dict: dict[str, Any] | None = dict(params.meta) if params.meta is not None else None
-        arguments = dict(params.arguments or {})
+        findings = (
+            ["ask_not_implemented"]
+            if decision is not None and decision.ask_not_implemented
+            else None
+        )
+        rule_id = decision.rule_id if decision is not None else None
+        would_deny = decision.would_deny if decision is not None else False
         try:
-            return await upstream.call_tool(
+            result = await upstream.call_tool(
                 original_tool,
                 arguments,
                 meta=meta_dict,
                 timeout=upstream.timeout_s,
             )
+            await self._record_call(
+                run_ctx=run_ctx,
+                server=alias,
+                tool=original_tool,
+                args_hash=args_hash,
+                findings=findings,
+                decision="allow" if decision is not None else None,
+                reason=decision.reason if decision is not None else None,
+                rule_id=rule_id,
+                policy_version=policy_ver,
+                mode=mode,
+                would_deny=would_deny,
+                start_time=t0,
+            )
+            return result
         except UpstreamTimeout as exc:
+            await self._record_call(
+                run_ctx=run_ctx,
+                server=alias,
+                tool=original_tool,
+                args_hash=args_hash,
+                findings=findings,
+                decision="error",
+                reason="error.upstream_timeout",
+                rule_id=rule_id,
+                policy_version=policy_ver,
+                mode=mode,
+                would_deny=would_deny,
+                start_time=t0,
+            )
             return _error_result(f"[mcpgw] error: error.upstream_timeout ({exc.message})")
         except UpstreamUnavailable as exc:
+            await self._record_call(
+                run_ctx=run_ctx,
+                server=alias,
+                tool=original_tool,
+                args_hash=args_hash,
+                findings=findings,
+                decision="error",
+                reason="error.upstream_unavailable",
+                rule_id=rule_id,
+                policy_version=policy_ver,
+                mode=mode,
+                would_deny=would_deny,
+                start_time=t0,
+            )
             return _error_result(f"[mcpgw] error: error.upstream_unavailable ({exc.message})")
         except UpstreamError as exc:
+            await self._record_call(
+                run_ctx=run_ctx,
+                server=alias,
+                tool=original_tool,
+                args_hash=args_hash,
+                findings=findings,
+                decision="error",
+                reason=exc.code,
+                rule_id=rule_id,
+                policy_version=policy_ver,
+                mode=mode,
+                would_deny=would_deny,
+                start_time=t0,
+            )
             return _error_result(f"[mcpgw] error: {exc.code} ({exc.message})")
 
     async def _on_list_resources(
@@ -150,9 +505,18 @@ class GatewayServer:
                     await self._refresh_task
                 self._refresh_task = None
             await self.registry.close_all()
+            if self._owns_evidence:
+                self.evidence.close()
+
+    def build_http_app(self, *, host: str = "127.0.0.1") -> Any:
+        """Build the Starlette Streamable HTTP app with Bearer auth middleware."""
+        app = self.server.streamable_http_app(streamable_http_path="/mcp", host=host)
+        app.add_middleware(_BearerAuthMiddleware, gateway=self)
+        return app
 
     async def serve_stdio(self) -> None:
         """Serve the gateway over stdio (protocol messages on stdout, logs on stderr)."""
+        self._transport_mode = "stdio"
         async with self.lifespan_context():
             init_opts = self.server.create_initialization_options(
                 NotificationOptions(tools_changed=True)
@@ -162,10 +526,11 @@ class GatewayServer:
 
     async def serve_http(self, *, host: str | None = None, port: int | None = None) -> None:
         """Serve the gateway over Streamable HTTP at /mcp."""
+        self._transport_mode = "http"
         bind_host = host or self.config.listen.host
         bind_port = port if port is not None else self.config.listen.port
         async with self.lifespan_context():
-            app = self.server.streamable_http_app(streamable_http_path="/mcp", host=bind_host)
+            app = self.build_http_app(host=bind_host)
             uv_config = uvicorn.Config(app, host=bind_host, port=bind_port, log_level="warning")
             uv_server = uvicorn.Server(uv_config)
             await uv_server.serve()

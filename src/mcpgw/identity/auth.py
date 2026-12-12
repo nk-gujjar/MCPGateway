@@ -1,0 +1,161 @@
+"""API key generation, constant-time verification, and RunContext construction."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+import secrets
+import uuid
+from collections.abc import Sequence
+from typing import Any
+
+from mcpgw.identity.models import IdentityRecord, RunContext
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_API_KEY_PREFIX = "mcpgw_"
+
+
+def hash_secret(secret: str) -> str:
+    """Return the stored ``sha256:<hex>`` digest for an API key secret."""
+    digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
+def normalize_key_hash(raw: str) -> str:
+    """Normalize a ``sha256:<hex>`` or bare 64-hex digest string to lowercase hex."""
+    stripped = raw.strip()
+    if stripped.lower().startswith("sha256:"):
+        stripped = stripped.split(":", 1)[1]
+    lowered = stripped.lower()
+    if not _HEX64.match(lowered):
+        raise ValueError("key_hash must be 'sha256:<64 hex chars>' or 64 hex chars")
+    return lowered
+
+
+def generate_api_key(identity_id: str) -> tuple[str, str]:
+    """Generate a one-time ``mcpgw_<id>_<secret>`` API key and its ``sha256:<hex>`` hash."""
+    clean_id = identity_id.strip()
+    if not clean_id:
+        raise ValueError("identity_id must not be empty")
+    # Hex secret contains no underscores, so parsing with rsplit("_", 1) is unambiguous.
+    secret = secrets.token_hex(24)
+    full_key = f"{_API_KEY_PREFIX}{clean_id}_{secret}"
+    return full_key, hash_secret(secret)
+
+
+def verify_api_key_token(token: str, expected_id: str, stored_hash_hex: str) -> bool:
+    """Verify a raw ``mcpgw_<id>_<secret>`` token in constant time."""
+    parsed = parse_api_key_token(token)
+    if parsed is None:
+        return False
+    token_id, secret = parsed
+    if not hmac.compare_digest(token_id, expected_id):
+        return False
+    computed_hex = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(computed_hex, stored_hash_hex)
+
+
+def parse_api_key_token(token: str) -> tuple[str, str] | None:
+    """Parse ``mcpgw_<id>_<secret>`` without revealing token contents on failure."""
+    if not token.startswith(_API_KEY_PREFIX):
+        return None
+    rest = token[len(_API_KEY_PREFIX) :]
+    if "_" not in rest:
+        return None
+    key_id, secret = rest.rsplit("_", 1)
+    if not key_id or not secret:
+        return None
+    return key_id, secret
+
+
+class Authenticator:
+    """Resolves caller identities for stdio and HTTP transports."""
+
+    def __init__(self, identities: Sequence[Any]) -> None:
+        self._api_keys: dict[str, IdentityRecord] = {}
+        self._stdio_identity: IdentityRecord | None = None
+
+        for entry in identities:
+            auth = entry.auth
+            groups = frozenset(entry.groups)
+            if auth.type == "stdio_config":
+                if self._stdio_identity is not None:
+                    raise ValueError("At most one identity may use auth.type='stdio_config'")
+                self._stdio_identity = IdentityRecord(
+                    id=entry.id,
+                    groups=groups,
+                    auth_type="stdio_config",
+                )
+            elif auth.type == "api_key":
+                if entry.id in self._api_keys:
+                    raise ValueError(f"Duplicate api_key identity id: '{entry.id}'")
+                self._api_keys[entry.id] = IdentityRecord(
+                    id=entry.id,
+                    groups=groups,
+                    auth_type="api_key",
+                    key_hash_hex=normalize_key_hash(auth.key_hash),
+                )
+
+    @property
+    def has_api_keys(self) -> bool:
+        """Return True if at least one API key identity is configured."""
+        return bool(self._api_keys)
+
+    @property
+    def has_stdio_identity(self) -> bool:
+        """Return True if a stdio_config identity is configured."""
+        return self._stdio_identity is not None
+
+    def resolve_stdio_identity(self) -> IdentityRecord:
+        """Return the configured stdio identity, or anonymous when none is configured."""
+        if self._stdio_identity is not None:
+            return self._stdio_identity
+        return IdentityRecord(id="anonymous", groups=frozenset(), auth_type="stdio_config")
+
+    def authenticate_bearer(self, authorization_header: str | None) -> IdentityRecord | None:
+        """Authenticate an HTTP ``Authorization: Bearer mcpgw_<id>_<secret>`` header."""
+        if not authorization_header:
+            return None
+        parts = authorization_header.strip().split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None
+        token = parts[1].strip()
+        parsed = parse_api_key_token(token)
+        if parsed is None:
+            return None
+        key_id, secret = parsed
+        record = self._api_keys.get(key_id)
+        if record is None or record.key_hash_hex is None:
+            # Perform a dummy hash so unknown ids do not skip SHA-256 work.
+            hashlib.sha256(secret.encode("utf-8")).hexdigest()
+            return None
+        computed_hex = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(computed_hex, record.key_hash_hex):
+            return None
+        return record
+
+
+def build_run_context(
+    identity: IdentityRecord | str,
+    *,
+    groups: frozenset[str] | None = None,
+    request_id: str | None = None,
+    trace_id: str | None = None,
+) -> RunContext:
+    """Construct a RunContext (run_id=None, binding='none' until Phase 4)."""
+    if isinstance(identity, IdentityRecord):
+        ident_id = identity.id
+        ident_groups = identity.groups if groups is None else groups
+    else:
+        ident_id = identity
+        ident_groups = groups if groups is not None else frozenset()
+
+    return RunContext(
+        request_id=request_id or uuid.uuid4().hex,
+        trace_id=trace_id or uuid.uuid4().hex,
+        identity=ident_id,
+        groups=ident_groups,
+        run_id=None,
+        binding="none",
+    )

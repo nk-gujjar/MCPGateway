@@ -48,4 +48,15 @@ This file records design choices not covered by the specification, pinned depend
 
 ### Phase 1 Design Choices
 - **Upstream `tools/list_changed` forwarding:** `@modelcontextprotocol/server-everything@2.4.1`'s `trigger-list-changed` (`{"list": "tools"}`) emits `notifications/tools/list_changed` without altering its 16 tool definitions. To ensure clients receive `tools/list_changed` when an upstream explicitly emits it (`P1-I-06`), `UpstreamRegistry` forwards `tools/list_changed` whenever an upstream sends the notification (while periodic `refresh_interval_s` polling only notifies when the merged catalog actually changes).
-- **`GatewayConfig` schema:** Allows optional `storage`, `identities`, `policy_file`, `pins`, `runs`, `failure_modes` blocks (matching `docs/ARCHITECTURE.md` section 7.1) with `extra="forbid"` at both top-level and `ServerConfig` level so unknown keys always fail `validate-config`.
+- **`GatewayConfig` schema:** Allows optional `storage`, `identities`, `policy_file`, `pins`, `runs`, `failure_modes` blocks (matching `docs/ARCHITECTURE.md` section 7.1) with `extra="forbid"` at both top-level and `ServerConfig` level so unknown keys always fail `validate-config`. Unquoted YAML 1.1 `mode: off` (`False`) is coerced to `"off"`.
+
+---
+
+## Phase 2
+
+### Decisions & Design Choices
+1. **HTTP Bearer authentication boundary (`_BearerAuthMiddleware`):** HTTP authentication runs as a pure ASGI middleware on `/mcp` whenever `api_key` identities are configured or `mode != "off"` (preserving Phase 1 unauthenticated `mode: off` pass-through behavior when no API keys are configured). Invalid/missing tokens return HTTP `401` with a generic JSON-RPC `-32001` (`Unauthorized: deny.auth`) body containing no tool names or token values, and append an `anonymous` `deny.auth` evidence row.
+2. **Pure `evaluate_fast` + separate `consume_limits`:** To keep `evaluate_fast` 100% pure, deterministic (`P2-H-01`), and safe for `tools/list` filtering without consuming rate-limit tokens, `evaluate_fast` inspects an immutable `Counters` snapshot while `consume_limits` returns the updated `Counters` for `GatewayServer._on_call_tool`.
+3. **API key token format (`mcpgw_<id>_<secret>`):** `generate_api_key` uses `secrets.token_hex(24)` for `<secret>` (containing no underscores) and `parse_api_key_token` splits with `rsplit("_", 1)` so `<id>` values containing underscores or hyphens remain unambiguous.
+4. **Evidence chain integrity & `ask` handling:** `EvidenceStore.append_sync` assigns contiguous `seq = last_seq + 1` inside `BEGIN IMMEDIATE` and includes `seq` in `record_without_hashes` so editing, deleting, or reordering rows in SQLite is detected by `verify_chain()`, which collects all anomalies (gaps, link mismatches, hash mismatches) and reports `first_bad_seq`. Rules with `decision: ask` are enforced as `deny` (`reason="ask.rule"`, `findings=["ask_not_implemented"]`) until Phase 5.
+5. **YAML line numbers in `PolicyError`:** `parse_policy_text` uses `yaml.compose` to resolve Pydantic `ValidationError` field paths back to 1-based YAML line numbers without injecting synthetic keys into validated dictionaries.

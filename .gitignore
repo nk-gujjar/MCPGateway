@@ -12,5 +12,8 @@ htmlcov/
 dist/
 build/
 testfleet/scratch-repo/
+*.db
+*.db-wal
+*.db-shm
 *.log
 .DS_Store

@@ -1,0 +1,26 @@
+version: 1
+defaults:
+  decision: deny
+tags:
+  "fs.write_*": [write]
+  "fs.edit_*": [write]
+rules:
+  - id: allow-fs-reads
+    match: { group: engineers, server: fs, tool: "read_*" }
+    decision: allow
+  - id: allow-fs-list
+    match: { group: engineers, server: fs, tool: "list_*" }
+    decision: allow
+  - id: allow-fs-get
+    match: { group: engineers, server: fs, tool: "get_*" }
+    decision: allow
+  - id: deny-fs-writes
+    match: { server: fs, tag: write }
+    decision: deny
+  - id: allow-time
+    match: { group: engineers, server: time }
+    decision: allow
+limits:
+  - id: agents-rate
+    match: { group: agents }
+    calls_per_minute: 60
