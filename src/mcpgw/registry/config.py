@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from mcpgw.identity.auth import normalize_key_hash
 
 ALIAS_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
 
@@ -32,6 +34,57 @@ class PinsConfig(BaseModel):
 
     first_seen: Literal["tofu", "hold"] = "tofu"
     refresh_interval_s: float | None = Field(default=None, gt=0)
+
+
+class StorageConfig(BaseModel):
+    """Storage configuration block."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = "sqlite:///./mcpgw.db"
+
+
+class StdioAuthConfig(BaseModel):
+    """Identity authentication config for stdio deployments."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["stdio_config"]
+
+
+class ApiKeyAuthConfig(BaseModel):
+    """API key authentication config for HTTP deployments."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["api_key"]
+    key_hash: str
+
+    @field_validator("key_hash")
+    @classmethod
+    def _validate_key_hash(cls, value: str) -> str:
+        return f"sha256:{normalize_key_hash(value)}"
+
+
+AuthConfig = Annotated[StdioAuthConfig | ApiKeyAuthConfig, Field(discriminator="type")]
+
+
+class IdentityConfig(BaseModel):
+    """Identity and group membership entry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    groups: list[str] = Field(default_factory=list)
+    auth: AuthConfig
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Identity id must not be empty")
+        return stripped
 
 
 class ServerConfig(BaseModel):
@@ -90,20 +143,31 @@ class GatewayConfig(BaseModel):
     listen: ListenConfig = Field(default_factory=ListenConfig)
     servers: list[ServerConfig] = Field(default_factory=list)
     refresh_interval_s: float = Field(default=300.0, gt=0)
-    storage: dict[str, Any] | None = None
-    identities: list[dict[str, Any]] = Field(default_factory=list)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    identities: list[IdentityConfig] = Field(default_factory=list)
     policy_file: str | None = None
     pins: PinsConfig | None = None
     runs: dict[str, Any] | None = None
     failure_modes: dict[str, Any] | None = None
 
     @model_validator(mode="after")
-    def _validate_unique_aliases(self) -> GatewayConfig:
-        seen: set[str] = set()
+    def _validate_unique_aliases_and_identities(self) -> GatewayConfig:
+        seen_aliases: set[str] = set()
         for server in self.servers:
-            if server.alias in seen:
+            if server.alias in seen_aliases:
                 raise ValueError(f"Duplicate server alias: '{server.alias}'")
-            seen.add(server.alias)
+            seen_aliases.add(server.alias)
+
+        seen_ids: set[str] = set()
+        stdio_count = 0
+        for ident in self.identities:
+            if ident.id in seen_ids:
+                raise ValueError(f"Duplicate identity id: '{ident.id}'")
+            seen_ids.add(ident.id)
+            if ident.auth.type == "stdio_config":
+                stdio_count += 1
+                if stdio_count > 1:
+                    raise ValueError("At most one identity may use auth.type='stdio_config'")
         return self
 
     @property

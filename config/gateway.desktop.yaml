@@ -1,0 +1,26 @@
+version: 1
+mode: enforce
+storage:
+  url: sqlite:////Users/niteshkumar/Documents/other/Gen AI Projects/MCPGateway/mcpgw.db
+policy_file: /Users/niteshkumar/Documents/other/Gen AI Projects/MCPGateway/config/policy.yaml
+identities:
+  - id: local-dev
+    groups: [engineers]
+    auth:
+      type: stdio_config
+servers:
+  - alias: fs
+    transport: stdio
+    command: /opt/homebrew/opt/node/bin/npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-filesystem@2.4.2"
+      - "/Users/niteshkumar/Documents/other/Gen AI Projects/MCPGateway/testfleet/sandbox"
+    env:
+      PATH: "/opt/homebrew/opt/node/bin:/usr/bin:/bin"
+    trust_tier: high
+  - alias: time
+    transport: stdio
+    command: /Users/niteshkumar/.local/bin/uvx
+    args: ["mcp-server-time==2026.12.5"]
+    trust_tier: high

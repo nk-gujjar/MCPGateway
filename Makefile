@@ -30,3 +30,6 @@ bench:
 
 bench-p1:
 	$(UV) run python bench/phase1.py
+
+bench-p2:
+	$(UV) run python bench/phase2.py

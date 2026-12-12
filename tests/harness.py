@@ -56,11 +56,13 @@ class GatewayHarness:
         transport: Literal["stdio", "http"],
         env: dict[str, str] | None = None,
         port: int | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         self.config_path = config_path
         self.transport = transport
         self.env = env or {}
         self._requested_port = port
+        self.headers = dict(headers) if headers else None
         self.port: int | None = None
         self.url: str | None = None
         self.client: ClientSession | None = None
@@ -218,6 +220,7 @@ class GatewayHarness:
                         http_client = await exit_stack.enter_async_context(
                             httpx2.AsyncClient(
                                 trust_env=False,
+                                headers=self.headers,
                                 timeout=httpx2.Timeout(30.0, read=300.0),
                             )
                         )

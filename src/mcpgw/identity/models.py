@@ -1,0 +1,28 @@
+"""Identity and RunContext data models."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """Execution context attached to each gateway operation."""
+
+    request_id: str
+    trace_id: str
+    identity: str
+    groups: frozenset[str]
+    run_id: str | None
+    binding: Literal["strong", "medium", "weak", "none"]
+
+
+@dataclass(frozen=True)
+class IdentityRecord:
+    """Validated identity definition from gateway configuration."""
+
+    id: str
+    groups: frozenset[str]
+    auth_type: Literal["stdio_config", "api_key"]
+    key_hash_hex: str | None = None

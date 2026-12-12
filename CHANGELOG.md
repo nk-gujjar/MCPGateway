@@ -2,6 +2,14 @@
 
 All notable changes to `mcpgw` are documented in this file.
 
+## [0.2.0] - Phase 2 (Identity, fast-path policy, and evidence log v0)
+- Implemented `mcpgw.identity` (`RunContext`, `IdentityRecord`, `Authenticator`, `mcpgw_<id>_<secret>` key generation and constant-time SHA-256 verification).
+- Implemented `mcpgw.policy` (`mypy` strict pure-function `evaluate_fast`, `bucket_take` token bucket, `consume_limits`, YAML loader with line-numbered errors, `off`/`audit`/`enforce` modes).
+- Implemented `mcpgw.evidence` (SQLite WAL `synchronous=FULL` append-only hash-chained `evidence` table, canonical JSON, argument hashing, and `verify_chain`).
+- Integrated `tools/list` filtering, `tools/call` policy enforcement, HTTP Bearer auth middleware, and per-call evidence logging into `GatewayServer`.
+- Added CLI commands: `mcpgw keys new-apikey`, `mcpgw policy check`, `mcpgw evidence verify`, and `mcpgw evidence tail`.
+- Added Phase 2 unit, Hypothesis property, integration, adversarial tamper, and performance tests (`P2-U-01`..`P2-P-01`) and `bench/results/phase-2.json`.
+
 ## [0.1.0] - Phase 1 (Pass-through aggregation)
 - Implemented `mcpgw.registry` (`ServerConfig`, `GatewayConfig`, `load_config`, `expose_name`, `build_catalog`, `UpstreamRegistry`).
 - Implemented `mcpgw.edge` (`UpstreamError`/`UpstreamTimeout`/`UpstreamUnavailable`, `StdioUpstream` with stderr logging and exponential backoff restarts, `HttpUpstream`, `GatewayServer` over stdio and Streamable HTTP).
