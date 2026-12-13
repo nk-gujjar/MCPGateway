@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -12,11 +13,35 @@ from pathlib import Path
 from mcpgw.approvals.models import ApprovalScope, ApprovalStatus
 from mcpgw.approvals.store import ApprovalStore
 from mcpgw.edge.gateway import GatewayServer, _resolve_policy_path, _resolve_storage_path
+from mcpgw.evidence.keys import generate_ed25519_keypair, load_public_keyring
 from mcpgw.evidence.store import EvidenceInput, EvidenceStore, format_evidence_row
 from mcpgw.identity.auth import generate_api_key
 from mcpgw.pins.store import PinStatus, PinStore
 from mcpgw.policy.loader import PolicyError, load_policy
 from mcpgw.registry.config import ConfigError, load_config
+
+
+def _load_dotenv(env_path: Path) -> None:
+    """Populate missing, non-empty env vars from a `.env` file without overriding os.environ."""
+    if not env_path.is_file():
+        return
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key and value:
+            os.environ.setdefault(key, value)
 
 
 def _configure_logging(*, level: str = "INFO") -> None:
@@ -76,13 +101,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to gateway YAML configuration file",
     )
 
-    keys_parser = subparsers.add_parser("keys", help="API key management commands")
+    keys_parser = subparsers.add_parser("keys", help="Key and signing key management commands")
     keys_sub = keys_parser.add_subparsers(dest="keys_command", required=True)
     new_key_parser = keys_sub.add_parser(
         "new-apikey",
         help="Generate a new API key and print its SHA-256 hash",
     )
     new_key_parser.add_argument("--identity", required=True, help="Identity ID for the key")
+
+    init_key_parser = keys_sub.add_parser(
+        "init",
+        help="Generate an Ed25519 keypair for evidence checkpoint signing",
+    )
+    init_key_parser.add_argument(
+        "--priv",
+        type=Path,
+        default=Path("./mcpgw-evidence.key.pem"),
+        help="Private key PEM output path (chmod 0600)",
+    )
+    init_key_parser.add_argument(
+        "--pub",
+        type=Path,
+        default=None,
+        help="Public key PEM output path (default: <priv>.pub.pem)",
+    )
+    init_key_parser.add_argument("--key-id", default=None, help="Optional explicit key ID")
+    init_key_parser.add_argument(
+        "--passphrase",
+        default=None,
+        help="Optional passphrase to encrypt private key PEM",
+    )
+    init_key_parser.add_argument(
+        "--passphrase-env",
+        default=None,
+        help="Environment variable containing private key passphrase",
+    )
+    init_key_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing key files",
+    )
 
     policy_parser = subparsers.add_parser("policy", help="Policy validation commands")
     policy_sub = policy_parser.add_subparsers(dest="policy_command", required=True)
@@ -92,15 +150,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     evidence_parser = subparsers.add_parser("evidence", help="Evidence chain commands")
     evidence_sub = evidence_parser.add_subparsers(dest="evidence_command", required=True)
-    ev_verify = evidence_sub.add_parser("verify", help="Verify evidence hash chain")
+    ev_verify = evidence_sub.add_parser("verify", help="Verify evidence hash chain and checkpoints")
     ev_verify.add_argument("--db", type=Path, default=None, help="Path to evidence SQLite DB")
     ev_verify.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+    ev_verify.add_argument(
+        "--pubkey",
+        type=Path,
+        action="append",
+        default=None,
+        help="Ed25519 public key PEM file or directory (repeatable for key rotation)",
+    )
 
     ev_tail = evidence_sub.add_parser("tail", help="Print recent evidence records")
     ev_tail.add_argument("--db", type=Path, default=None, help="Path to evidence SQLite DB")
     ev_tail.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
     ev_tail.add_argument("-n", "--limit", type=int, default=20, help="Number of rows to print")
     ev_tail.add_argument("--follow", action="store_true", help="Follow new evidence rows")
+
+    ev_export = evidence_sub.add_parser("export", help="Export evidence records as canonical JSONL")
+    ev_export.add_argument("--db", type=Path, default=None, help="Path to evidence SQLite DB")
+    ev_export.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+    ev_export.add_argument("-o", "--out", type=Path, default=None, help="Output JSONL path")
+    ev_export.add_argument("--after-seq", type=int, default=0, help="Export records with seq > N")
+    ev_export.add_argument(
+        "--include-checkpoints",
+        action="store_true",
+        help="Include checkpoint summary lines at end of JSONL export",
+    )
 
     pins_parser = subparsers.add_parser("pins", help="Tool definition pin commands")
     pins_sub = pins_parser.add_subparsers(dest="pins_command", required=True)
@@ -214,6 +290,38 @@ def _cmd_new_apikey(identity_id: str) -> int:
     return 0
 
 
+def _cmd_keys_init(
+    *,
+    priv_path: Path,
+    pub_path: Path | None,
+    key_id: str | None,
+    passphrase: str | None,
+    passphrase_env: str | None,
+    force: bool,
+) -> int:
+    effective_passphrase = passphrase
+    if effective_passphrase is None and passphrase_env:
+        effective_passphrase = os.environ.get(passphrase_env)
+        if not effective_passphrase:
+            print(f"Error: environment variable {passphrase_env} is not set", file=sys.stderr)
+            return 1
+    try:
+        resolved_id, out_priv, out_pub = generate_ed25519_keypair(
+            priv_path,
+            pub_path,
+            passphrase=effective_passphrase,
+            key_id=key_id,
+            force=force,
+        )
+    except (FileExistsError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"key_id:      {resolved_id}")
+    print(f"private_key: {out_priv} (mode 0600)")
+    print(f"public_key:  {out_pub}")
+    return 0
+
+
 def _cmd_policy_check(policy_path: Path | None) -> int:
     if policy_path is None:
         print("Error: policy file path is required", file=sys.stderr)
@@ -239,7 +347,63 @@ def _resolve_db_path(db: Path | None, config: Path | None) -> Path:
     return Path("./mcpgw.db")
 
 
-def _cmd_evidence_verify(db: Path | None, config: Path | None) -> int:
+def _cmd_evidence_verify(
+    db: Path | None,
+    config: Path | None,
+    pubkeys: list[Path] | None = None,
+) -> int:
+    try:
+        db_path = _resolve_db_path(db, config)
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if not db_path.is_file():
+        print(f"Evidence database not found: {db_path}", file=sys.stderr)
+        return 1
+
+    keyring = None
+    if pubkeys:
+        try:
+            keyring = load_public_keyring(pubkeys)
+        except (OSError, ValueError) as exc:
+            print(f"Error loading public key(s): {exc}", file=sys.stderr)
+            return 1
+
+    store = EvidenceStore(db_path)
+    try:
+        result = store.verify_chain(public_keys=keyring)
+    finally:
+        store.close()
+
+    if result.ok:
+        cp_msg = ""
+        if result.last_verified_checkpoint is not None:
+            cp = result.last_verified_checkpoint
+            cp_msg = (
+                f", last verified checkpoint id={cp.id} seq={cp.seq_from}..{cp.seq_to} "
+                f"key_id={cp.key_id}"
+            )
+        print(f"Evidence chain OK ({result.checked_count} record(s) verified{cp_msg})")
+        return 0
+
+    print(
+        f"Evidence chain FAILED at seq={result.first_bad_seq} "
+        f"({len(result.issues)} issue(s) across {result.checked_count} record(s)):",
+        file=sys.stderr,
+    )
+    for issue in result.issues:
+        print(f"  seq={issue.seq} [{issue.kind}]: {issue.detail}", file=sys.stderr)
+    return 1
+
+
+def _cmd_evidence_export(
+    *,
+    db: Path | None,
+    config: Path | None,
+    out_path: Path | None,
+    after_seq: int,
+    include_checkpoints: bool,
+) -> int:
     try:
         db_path = _resolve_db_path(db, config)
     except ConfigError as exc:
@@ -251,22 +415,23 @@ def _cmd_evidence_verify(db: Path | None, config: Path | None) -> int:
 
     store = EvidenceStore(db_path)
     try:
-        result = store.verify_chain()
+        lines = list(
+            store.iter_export_lines(
+                after_seq=after_seq,
+                include_checkpoints=include_checkpoints,
+            )
+        )
     finally:
         store.close()
 
-    if result.ok:
-        print(f"Evidence chain OK ({result.checked_count} record(s) verified)")
-        return 0
-
-    print(
-        f"Evidence chain FAILED at seq={result.first_bad_seq} "
-        f"({len(result.issues)} issue(s) across {result.checked_count} record(s)):",
-        file=sys.stderr,
-    )
-    for issue in result.issues:
-        print(f"  seq={issue.seq} [{issue.kind}]: {issue.detail}", file=sys.stderr)
-    return 1
+    payload = "\n".join(lines) + ("\n" if lines else "")
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(payload, encoding="utf-8")
+        print(f"Exported {len(lines)} JSONL record(s) to {out_path}")
+    else:
+        sys.stdout.write(payload)
+    return 0
 
 
 def _cmd_evidence_tail(
@@ -486,6 +651,7 @@ def _cmd_approvals_decide(
 
 def main(argv: list[str] | None = None) -> int:
     """Run the mcpgw CLI and return an exit status code."""
+    _load_dotenv(Path.cwd() / ".env")
     parser = build_parser()
     args = parser.parse_args(argv)
     _configure_logging(level=args.log_level)
@@ -493,21 +659,42 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "validate-config":
         return _cmd_validate_config(args.config)
     if args.command == "serve":
+        cfg_dir = args.config.resolve().parent
+        _load_dotenv(cfg_dir / ".env")
+        _load_dotenv(cfg_dir.parent / ".env")
         return _cmd_serve(
             transport=args.transport,
             config_path=args.config,
             host=args.host,
             port=args.port,
         )
-    if args.command == "keys" and args.keys_command == "new-apikey":
-        return _cmd_new_apikey(args.identity)
+    if args.command == "keys":
+        if args.keys_command == "new-apikey":
+            return _cmd_new_apikey(args.identity)
+        if args.keys_command == "init":
+            return _cmd_keys_init(
+                priv_path=args.priv,
+                pub_path=args.pub,
+                key_id=args.key_id,
+                passphrase=args.passphrase,
+                passphrase_env=args.passphrase_env,
+                force=args.force,
+            )
     if args.command == "policy" and args.policy_command == "check":
         return _cmd_policy_check(args.opt_path or args.path)
     if args.command == "evidence":
         if args.evidence_command == "verify":
-            return _cmd_evidence_verify(args.db, args.config)
+            return _cmd_evidence_verify(args.db, args.config, args.pubkey)
         if args.evidence_command == "tail":
             return _cmd_evidence_tail(args.db, args.config, args.limit, args.follow)
+        if args.evidence_command == "export":
+            return _cmd_evidence_export(
+                db=args.db,
+                config=args.config,
+                out_path=args.out,
+                after_seq=args.after_seq,
+                include_checkpoints=args.include_checkpoints,
+            )
     if args.command == "pins":
         if args.pins_command == "list":
             return _cmd_pins_list(args.db, args.config, args.status)

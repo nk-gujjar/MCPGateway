@@ -16,4 +16,9 @@ testfleet/scratch-repo/
 *.db-wal
 *.db-shm
 *.log
+.env
+.env.*
+!.env.example
+*.key
+*.pub
 .DS_Store

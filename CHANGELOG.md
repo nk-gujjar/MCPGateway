@@ -2,6 +2,12 @@
 
 All notable changes to `mcpgw` are documented in this file.
 
+## [0.6.0] - Phase 6 (Signed evidence, verification, and observability)
+- Implemented Ed25519 key management (`mcpgw.evidence.keys`: `generate_ed25519_keypair` with `0o600` private PEM and optional passphrase, `SigningKey`, `load_private_key`, `load_public_keyring`) and `mcpgw keys init` CLI.
+- Upgraded `EvidenceStore` with `checkpoints` table signing (`checkpoint_every_n`, `checkpoint_interval_s`, and shutdown checkpointing), idempotent `schema_version` / `PRAGMA user_version` upgrades, keyring verification reporting `last_verified_checkpoint`, and canonical JSONL export (`mcpgw evidence verify --pubkey FILE`, `mcpgw evidence export`).
+- Implemented `mcpgw.obs` (`TelemetryManager` for OpenTelemetry spans `mcpgw.tools.call`/`mcpgw.policy`/`mcpgw.inspect`/`mcpgw.upstream` and gateway/upstream latency, decision, inspector, approval-wait, and error metrics; batched async OTLP `LangfuseExporter` posting to `/api/public/otel/v1/traces` correlated by `run_id` with `LANGFUSE_BASE_URL` `.env` support; `sanitize` scrubber for secrets, raw args, and canary tokens).
+- Added Phase 6 unit tests (roundtrip, full tamper matrix, key rotation, v0->v1 migration, OTel + Langfuse mock exporter, telemetry hygiene scan), `kill -9` crash-safety integration test + end-to-end Langfuse HTTP test, and `bench/phase6.py` (`bench/results/phase-6.json`).
+
 ## [0.5.0] - Phase 5 (Approvals, budgets, and resilience)
 - Implemented `mcpgw.approvals` (SQLite WAL `ApprovalStore` supporting single-use `call`, `run`, and `window` scopes, prior denial persistence, expiry, `redact_args_preview` scrubber, and async Slack-compatible `WebhookNotifier` with bounded retries).
 - Added `mcpgw approvals list`, `mcpgw approvals approve ID --scope call|run|window`, and `mcpgw approvals deny ID` CLI commands with `admin` evidence logging.

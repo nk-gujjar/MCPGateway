@@ -95,6 +95,34 @@ class ResilienceConfig(BaseModel):
     health_check_interval_s: float = Field(default=5.0, gt=0)
 
 
+class EvidenceConfig(BaseModel):
+    """Evidence checkpoint signing configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    checkpoint_every_n: int = Field(default=100, gt=0)
+    checkpoint_interval_s: float = Field(default=60.0, gt=0)
+    signing_key_path: str | None = None
+    signing_key_id: str | None = None
+    signing_passphrase_env: str | None = None
+
+
+class ObservabilityConfig(BaseModel):
+    """OpenTelemetry and Langfuse telemetry configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    otel_enabled: bool = True
+    service_name: str = "mcpgw"
+    langfuse_enabled: bool = False
+    langfuse_host: str | None = None
+    langfuse_base_url_env: str = "LANGFUSE_BASE_URL"
+    langfuse_public_key_env: str = "LANGFUSE_PUBLIC_KEY"
+    langfuse_secret_key_env: str = "LANGFUSE_SECRET_KEY"
+    batch_size: int = Field(default=20, gt=0)
+    flush_interval_s: float = Field(default=5.0, gt=0)
+
+
 class StorageConfig(BaseModel):
     """Storage configuration block."""
 
@@ -211,6 +239,8 @@ class GatewayConfig(BaseModel):
     failure_modes: FailureModesConfig | None = None
     approvals: ApprovalsConfig | None = None
     resilience: ResilienceConfig | None = None
+    evidence: EvidenceConfig | None = None
+    observability: ObservabilityConfig | None = None
 
     @model_validator(mode="after")
     def _validate_unique_aliases_and_identities(self) -> GatewayConfig:

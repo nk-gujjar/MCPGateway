@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import sqlite3
 import time
 import uuid
@@ -13,6 +14,8 @@ import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -31,6 +34,7 @@ from mcpgw.edge.errors import UpstreamError, UpstreamTimeout, UpstreamUnavailabl
 from mcpgw.edge.resilience import CircuitBreaker
 from mcpgw.edge.upstream import create_upstream
 from mcpgw.evidence.canonical import hash_arguments
+from mcpgw.evidence.keys import SigningKey, load_private_key
 from mcpgw.evidence.store import EvidenceInput, EvidenceStore
 from mcpgw.identity.auth import Authenticator, build_run_context
 from mcpgw.identity.models import IdentityRecord, RunContext
@@ -38,6 +42,8 @@ from mcpgw.inspect.arguments import inspect_arguments
 from mcpgw.inspect.definition import inspect_definition, max_severity
 from mcpgw.inspect.models import Finding, Severity
 from mcpgw.inspect.results import DEFAULT_MAX_RESULT_CHARS, apply_result_inspection
+from mcpgw.obs.langfuse import LangfuseExporter
+from mcpgw.obs.telemetry import TelemetryManager
 from mcpgw.pins.store import PinStore
 from mcpgw.policy.engine import (
     consume_limits,
@@ -55,9 +61,11 @@ from mcpgw.provenance.models import DeepFacts, FingerprintSet
 from mcpgw.provenance.store import RunStore
 from mcpgw.registry.config import (
     ApprovalsConfig,
+    EvidenceConfig,
     FailureModesConfig,
     GatewayConfig,
     InspectionConfig,
+    ObservabilityConfig,
     ResilienceConfig,
     RunsConfig,
     ServerConfig,
@@ -194,8 +202,26 @@ def _resolve_storage_path(raw_url: str, config_dir: Path | None) -> str:
     return raw_url
 
 
+@dataclass
+class _CallTelemetryState:
+    """Sanitized per-call metadata collected during ``_on_call_tool``."""
+
+    identity: str = "anonymous"
+    run_id: str | None = None
+    server: str | None = None
+    tool: str | None = None
+    args_hash: str = ""
+    decision: str = "allow"
+    reason: str | None = None
+    rule_id: str | None = None
+    error_origin: str | None = None
+    upstream_ms: float | None = None
+    findings: list[str] = field(default_factory=list)
+    labels: list[str] = field(default_factory=list)
+
+
 class GatewayServer:
-    """Aggregating MCP gateway with policy, pins, provenance, approvals, and resilience."""
+    """Aggregating MCP gateway with policy, pins, provenance, approvals, resilience, and obs."""
 
     def __init__(
         self,
@@ -207,6 +233,9 @@ class GatewayServer:
         runs: RunStore | None = None,
         approvals: ApprovalStore | None = None,
         webhook: WebhookNotifier | None = None,
+        signing_key: SigningKey | None = None,
+        telemetry: TelemetryManager | None = None,
+        langfuse: LangfuseExporter | None = None,
         config_dir: Path | None = None,
         cwd: Path | None = None,
     ) -> None:
@@ -236,6 +265,57 @@ class GatewayServer:
         self._failure_modes = config.failure_modes or FailureModesConfig()
         self._approvals_cfg = config.approvals or ApprovalsConfig()
         self._resilience_cfg = config.resilience or ResilienceConfig()
+        self._evidence_cfg = config.evidence or EvidenceConfig()
+        self._obs_cfg = config.observability or ObservabilityConfig()
+
+        self._signing_key: SigningKey | None = signing_key
+        if self._signing_key is None and self._evidence_cfg.signing_key_path:
+            key_path = _resolve_policy_path(self._evidence_cfg.signing_key_path, config_dir)
+            passphrase = (
+                os.environ.get(self._evidence_cfg.signing_passphrase_env)
+                if self._evidence_cfg.signing_passphrase_env
+                else None
+            )
+            self._signing_key = load_private_key(
+                key_path,
+                passphrase=passphrase,
+                key_id=self._evidence_cfg.signing_key_id,
+            )
+
+        self._owns_telemetry = telemetry is None
+        self._telemetry = (
+            telemetry
+            if telemetry is not None
+            else TelemetryManager(
+                service_name=self._obs_cfg.service_name,
+                enabled=self._obs_cfg.otel_enabled,
+            )
+        )
+        self._owns_langfuse = langfuse is None
+        self._langfuse: LangfuseExporter | None = langfuse
+        if self._langfuse is None and self._obs_cfg.langfuse_enabled:
+            pub = os.environ.get(self._obs_cfg.langfuse_public_key_env, "")
+            sec = os.environ.get(self._obs_cfg.langfuse_secret_key_env, "")
+            host = (
+                (self._obs_cfg.langfuse_host or "").strip()
+                or os.environ.get(self._obs_cfg.langfuse_base_url_env, "").strip()
+                or os.environ.get("LANGFUSE_HOST", "").strip()
+                or "https://cloud.langfuse.com"
+            )
+            if pub and sec:
+                self._langfuse = LangfuseExporter(
+                    host=host,
+                    public_key=pub,
+                    secret_key=sec,
+                    service_name=self._obs_cfg.service_name,
+                    batch_size=self._obs_cfg.batch_size,
+                )
+            else:
+                logger.warning(
+                    "Langfuse enabled in config, but credentials missing in env (%s/%s)",
+                    self._obs_cfg.langfuse_public_key_env,
+                    self._obs_cfg.langfuse_secret_key_env,
+                )
 
         self._owns_runs = runs is None
         self.runs = (
@@ -283,7 +363,7 @@ class GatewayServer:
         )
         self.server: Server[None] = Server(
             "mcpgw",
-            version="0.5.0",
+            version="0.6.0",
             on_list_tools=self._on_list_tools,
             on_call_tool=self._on_call_tool,
             on_list_resources=self._on_list_resources,
@@ -291,6 +371,10 @@ class GatewayServer:
         )
         self._refresh_task: asyncio.Task[None] | None = None
         self._health_task: asyncio.Task[None] | None = None
+        self._checkpoint_task: asyncio.Task[None] | None = None
+        self._langfuse_flush_task: asyncio.Task[None] | None = None
+        self._checkpoint_lock = asyncio.Lock()
+        self._approval_created_at: dict[str, float] = {}
 
     def _is_circuit_open(self, alias: str) -> bool:
         breaker = self._breakers.get(alias)
@@ -314,12 +398,48 @@ class GatewayServer:
         return len(self._evidence_buffer)
 
     @property
+    def telemetry(self) -> TelemetryManager:
+        """Return the active OpenTelemetry manager for spans and metrics."""
+        return self._telemetry
+
+    @property
+    def langfuse(self) -> LangfuseExporter | None:
+        """Return the configured Langfuse exporter, if any."""
+        return self._langfuse
+
+    @property
+    def signing_key(self) -> SigningKey | None:
+        """Return the configured Ed25519 signing key, if any."""
+        return self._signing_key
+
+    async def _maybe_checkpoint(self, *, force: bool = False) -> None:
+        """Create a signed evidence checkpoint when cadence N or shutdown force applies."""
+        if self._signing_key is None:
+            return
+        async with self._checkpoint_lock:
+            try:
+                if (
+                    force
+                    or self.evidence.pending_checkpoint_count_sync()
+                    >= self._evidence_cfg.checkpoint_every_n
+                ):
+                    await self.evidence.create_checkpoint(self._signing_key)
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("Evidence checkpoint write error: %s", exc)
+
+    @property
     def requires_http_auth(self) -> bool:
         """Return True when HTTP requests require Bearer API key authentication."""
         return self.authenticator.has_api_keys or self.config.mode != "off"
 
     async def record_auth_failure(self) -> None:
         """Append an anonymous deny.auth evidence record without logging any secrets."""
+        self._telemetry.record_error(origin="auth", code="deny.auth")
+        self._telemetry.record_decision(
+            decision="deny",
+            reason="deny.auth",
+            mode=self.config.mode,
+        )
         entry = EvidenceInput(
             kind="call",
             identity="anonymous",
@@ -330,6 +450,7 @@ class GatewayServer:
         )
         with contextlib.suppress(sqlite3.Error, OSError):
             await self.evidence.append(entry)
+            await self._maybe_checkpoint()
 
     def _track_session(self, ctx: ServerRequestContext[None]) -> None:
         conn = getattr(ctx.session, "_connection", None)
@@ -441,6 +562,12 @@ class GatewayServer:
             trust_tier = server_cfg.trust_tier if server_cfg is not None else "medium"
             for tool in tools_by_alias[alias]:
                 findings = inspect_definition(tool)
+                for df in findings:
+                    self._telemetry.record_inspector_hit(
+                        inspector="definition",
+                        rule_id=df.rule_id,
+                        severity=df.severity,
+                    )
                 max_sev = max_severity(findings)
                 pol_quarantine, pol_rule_id = evaluate_registration_quarantine(
                     self.policy,
@@ -492,6 +619,7 @@ class GatewayServer:
                                 mode=self.config.mode,
                             )
                         )
+                        await self._maybe_checkpoint()
         return state_changed
 
     async def _on_list_tools(
@@ -567,8 +695,17 @@ class GatewayServer:
         would_deny: bool,
         start_time: float,
         trust_tier: str = "medium",
+        telemetry_state: _CallTelemetryState | None = None,
     ) -> bool:
         """Append evidence record; returns False iff store failed and trust tier is fail-closed."""
+        if telemetry_state is not None:
+            telemetry_state.decision = decision or ("off" if mode == "off" else "allow")
+            telemetry_state.reason = reason
+            telemetry_state.rule_id = rule_id
+            if labels:
+                telemetry_state.labels = list(labels)
+            if findings:
+                telemetry_state.findings = list(findings)
         latency_ms = (time.perf_counter() - start_time) * 1000.0
         entry = EvidenceInput(
             kind="call",
@@ -595,10 +732,15 @@ class GatewayServer:
                 await self.evidence.append(buffered)
                 self._evidence_buffer.popleft()
             await self.evidence.append(entry)
+            await self._maybe_checkpoint()
             return True
         except (sqlite3.Error, OSError) as exc:
             logger.warning("EvidenceStore write error (%s/%s): %s", server, tool, exc)
             if self._tier_is_closed(trust_tier):
+                if telemetry_state is not None:
+                    telemetry_state.decision = "error"
+                    telemetry_state.reason = "error.failclosed"
+                    telemetry_state.error_origin = "evidence_store"
                 return False
             self._evidence_buffer.append(entry)
             return True
@@ -660,12 +802,137 @@ class GatewayServer:
 
         raise UpstreamUnavailable(f"Upstream '{alias}' retries exhausted")
 
+    def _record_approval_wait(self, apr_rec: ApprovalRecord, *, outcome: str) -> None:
+        created_pc = self._approval_created_at.pop(apr_rec.id, None)
+        if created_pc is not None:
+            wait_ms = max(0.0, (time.perf_counter() - created_pc) * 1000.0)
+        elif apr_rec.decided_at:
+            try:
+                decided_ts = datetime.fromisoformat(apr_rec.decided_at).timestamp()
+                wait_ms = max(0.0, (time.time() - decided_ts) * 1000.0)
+            except ValueError:
+                wait_ms = 0.0
+        else:
+            wait_ms = 0.0
+        self._telemetry.record_approval_wait(
+            wait_ms=wait_ms,
+            scope=apr_rec.scope or "call",
+            outcome=outcome,
+        )
+
     async def _on_call_tool(
         self,
         ctx: ServerRequestContext[None],
         params: types.CallToolRequestParams,
     ) -> types.CallToolResult:
         t0 = time.perf_counter()
+        wall_start = time.time()
+        state = _CallTelemetryState(tool=params.name)
+        mode = self.config.mode
+
+        with self._telemetry.start_span(
+            "mcpgw.tools.call",
+            attributes={"mcpgw.mode": mode, "mcpgw.tool": params.name},
+        ) as root_span:
+            try:
+                return await self._execute_call_tool(
+                    ctx,
+                    params,
+                    start_time=t0,
+                    state=state,
+                )
+            except Exception as exc:
+                state.decision = "error"
+                state.reason = "error.internal"
+                state.error_origin = state.error_origin or "gateway"
+                self._telemetry.mark_error(root_span, f"error.internal:{type(exc).__name__}")
+                raise
+            finally:
+                total_ms = (time.perf_counter() - t0) * 1000.0
+                gateway_ms = max(0.0, total_ms - (state.upstream_ms or 0.0))
+                self._telemetry.set_span_attributes(
+                    root_span,
+                    {
+                        "mcpgw.identity": state.identity,
+                        "mcpgw.run_id": state.run_id,
+                        "mcpgw.server": state.server,
+                        "mcpgw.tool": state.tool,
+                        "mcpgw.args_hash": state.args_hash,
+                        "mcpgw.decision": state.decision,
+                        "mcpgw.reason": state.reason,
+                        "mcpgw.rule_id": state.rule_id,
+                    },
+                )
+                if state.decision in ("deny", "error"):
+                    self._telemetry.mark_error(root_span, state.reason or state.decision)
+                self._telemetry.record_tool_call(
+                    server=state.server or "unknown",
+                    tool=state.tool or params.name,
+                )
+                self._telemetry.record_decision(
+                    decision=state.decision,
+                    reason=state.reason or "none",
+                    mode=mode,
+                )
+                self._telemetry.record_latencies(
+                    gateway_ms=gateway_ms,
+                    upstream_ms=state.upstream_ms,
+                    mode=mode,
+                    decision=state.decision,
+                    server=state.server,
+                    tool=state.tool,
+                )
+                if state.error_origin:
+                    self._telemetry.record_error(
+                        origin=state.error_origin,
+                        code=state.reason or "error",
+                    )
+                if self._langfuse is not None:
+                    wall_end = time.time()
+                    span_label = (
+                        f"tools/call:{state.server}.{state.tool}"
+                        if state.server
+                        else f"tools/call:{state.tool or params.name}"
+                    )
+                    try:
+                        await self._langfuse.record_call_span(
+                            run_id=state.run_id,
+                            identity=state.identity,
+                            name=span_label,
+                            start_epoch_s=wall_start,
+                            end_epoch_s=wall_end,
+                            metadata={
+                                "server": state.server,
+                                "tool": state.tool,
+                                "args_hash": state.args_hash,
+                                "mode": mode,
+                                "decision": state.decision,
+                                "reason": state.reason,
+                                "rule_id": state.rule_id,
+                                "labels": state.labels,
+                                "findings": state.findings,
+                                "gateway_ms": round(gateway_ms, 3),
+                                "upstream_ms": (
+                                    round(state.upstream_ms, 3)
+                                    if state.upstream_ms is not None
+                                    else None
+                                ),
+                            },
+                            is_error=state.decision in ("deny", "error"),
+                            status_message=state.reason,
+                        )
+                    except Exception as exc:
+                        logger.warning("Langfuse span recording failed: %s", exc)
+
+    async def _execute_call_tool(
+        self,
+        ctx: ServerRequestContext[None],
+        params: types.CallToolRequestParams,
+        *,
+        start_time: float,
+        state: _CallTelemetryState,
+    ) -> types.CallToolResult:
+        t0 = start_time
         self._track_session(ctx)
         run_ctx, run_store_degraded = await self._resolve_context(
             ctx,
@@ -676,6 +943,10 @@ class GatewayServer:
         args_hash = hash_arguments(arguments)
         mode = self.config.mode
         policy_ver = None if mode == "off" else self.policy.policy_version
+
+        state.identity = run_ctx.identity
+        state.run_id = run_ctx.run_id
+        state.args_hash = args_hash
 
         resolved = self.registry.resolve(params.name)
         if resolved is None:
@@ -693,12 +964,16 @@ class GatewayServer:
                 mode=mode,
                 would_deny=False,
                 start_time=t0,
+                telemetry_state=state,
             )
             return _error_result("[mcpgw] deny: deny.unknown_tool")
 
         alias, original_tool = resolved
+        state.server = alias
+        state.tool = original_tool
         upstream = self.registry.upstreams.get(alias)
         if upstream is None:
+            state.error_origin = "upstream"
             await self._record_call(
                 run_ctx=run_ctx,
                 server=alias,
@@ -713,6 +988,7 @@ class GatewayServer:
                 mode=mode,
                 would_deny=False,
                 start_time=t0,
+                telemetry_state=state,
             )
             return _error_result("[mcpgw] error: error.upstream_unavailable")
 
@@ -744,6 +1020,7 @@ class GatewayServer:
                         would_deny=False,
                         start_time=t0,
                         trust_tier=trust_tier,
+                        telemetry_state=state,
                     )
                     return _error_result("[mcpgw] deny: deny.pin_mismatch")
                 findings_list.append(f"pin_status:{pin.status}")
@@ -760,49 +1037,71 @@ class GatewayServer:
                 args_hash=args_hash,
             )
             now = time.monotonic()
-            try:
-                decision = evaluate_fast(
-                    self.policy,
-                    run_ctx,
-                    op,
-                    self._counters,
-                    mode=mode,
-                    now=now,
-                )
-                self._counters = consume_limits(
-                    self.policy,
-                    run_ctx,
-                    op,
-                    self._counters,
-                    now=now,
-                )
-            except Exception as exc:
-                logger.warning("Fast-path policy error for %s.%s: %s", alias, original_tool, exc)
-                findings_list.append("policy_engine_unavailable")
-                if mode == "enforce" and self._tier_is_closed(trust_tier):
-                    await self._record_call(
-                        run_ctx=run_ctx,
-                        server=alias,
-                        tool=original_tool,
-                        args_hash=args_hash,
-                        labels=None,
-                        findings=findings_list,
-                        decision="error",
-                        reason="error.failclosed",
-                        rule_id=None,
-                        policy_version=policy_ver,
+            with self._telemetry.start_span(
+                "mcpgw.policy",
+                attributes={
+                    "mcpgw.phase": "fast",
+                    "mcpgw.server": alias,
+                    "mcpgw.tool": original_tool,
+                },
+            ) as pol_span:
+                try:
+                    decision = evaluate_fast(
+                        self.policy,
+                        run_ctx,
+                        op,
+                        self._counters,
                         mode=mode,
-                        would_deny=False,
-                        start_time=t0,
-                        trust_tier=trust_tier,
+                        now=now,
                     )
-                    return _error_result("[mcpgw] error: error.failclosed")
-                decision = Decision(
-                    verdict="allow",
-                    reason="allow.failopen",
-                    rule_id=None,
-                    would_deny=False,
-                )
+                    self._counters = consume_limits(
+                        self.policy,
+                        run_ctx,
+                        op,
+                        self._counters,
+                        now=now,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Fast-path policy error for %s.%s: %s", alias, original_tool, exc
+                    )
+                    self._telemetry.mark_error(pol_span, "policy_engine_unavailable")
+                    findings_list.append("policy_engine_unavailable")
+                    if mode == "enforce" and self._tier_is_closed(trust_tier):
+                        state.error_origin = "policy"
+                        await self._record_call(
+                            run_ctx=run_ctx,
+                            server=alias,
+                            tool=original_tool,
+                            args_hash=args_hash,
+                            labels=None,
+                            findings=findings_list,
+                            decision="error",
+                            reason="error.failclosed",
+                            rule_id=None,
+                            policy_version=policy_ver,
+                            mode=mode,
+                            would_deny=False,
+                            start_time=t0,
+                            trust_tier=trust_tier,
+                            telemetry_state=state,
+                        )
+                        return _error_result("[mcpgw] error: error.failclosed")
+                    decision = Decision(
+                        verdict="allow",
+                        reason="allow.failopen",
+                        rule_id=None,
+                        would_deny=False,
+                    )
+                else:
+                    self._telemetry.set_span_attributes(
+                        pol_span,
+                        {
+                            "mcpgw.decision": decision.verdict,
+                            "mcpgw.reason": decision.reason,
+                            "mcpgw.rule_id": decision.rule_id,
+                        },
+                    )
 
             if decision.verdict == "deny":
                 await self._record_call(
@@ -820,12 +1119,14 @@ class GatewayServer:
                     would_deny=False,
                     start_time=t0,
                     trust_tier=trust_tier,
+                    telemetry_state=state,
                 )
                 return _error_result(_format_denial(decision))
 
             if run_store_degraded:
                 findings_list.append("run_store_unavailable")
                 if mode == "enforce" and self._should_fail_closed(trust_tier, tags):
+                    state.error_origin = "run_store"
                     await self._record_call(
                         run_ctx=run_ctx,
                         server=alias,
@@ -841,60 +1142,87 @@ class GatewayServer:
                         would_deny=False,
                         start_time=t0,
                         trust_tier=trust_tier,
+                        telemetry_state=state,
                     )
                     return _error_result("[mcpgw] error: error.failclosed")
 
             run_prov = None
             if decision.needs_inspection or bool(tags & _SINK_TAGS):
-                arg_findings: list[Finding] = inspect_arguments(
-                    arguments,
-                    max_arg_chars=self._inspection_cfg.max_arg_chars,
-                )
-                for af in arg_findings:
-                    findings_list.append(f"{af.severity}:{af.rule_id}")
-
-                if run_ctx.run_id is not None and not run_store_degraded:
-                    try:
-                        run_prov = await self.runs.get_run_provenance(run_ctx.run_id)
-                    except (sqlite3.Error, OSError) as exc:
-                        logger.warning("RunStore read error for run_id=%s: %s", run_ctx.run_id, exc)
-                        run_store_degraded = True
-                        findings_list.append("run_store_unavailable")
-                        if mode == "enforce" and self._should_fail_closed(trust_tier, tags):
-                            await self._record_call(
-                                run_ctx=run_ctx,
-                                server=alias,
-                                tool=original_tool,
-                                args_hash=args_hash,
-                                labels=None,
-                                findings=findings_list,
-                                decision="error",
-                                reason="error.failclosed",
-                                rule_id=None,
-                                policy_version=policy_ver,
-                                mode=mode,
-                                would_deny=False,
-                                start_time=t0,
-                                trust_tier=trust_tier,
-                            )
-                            return _error_result("[mcpgw] error: error.failclosed")
-
-                if run_prov is not None:
-                    run_labels_set = run_prov.labels
-                    flow_res = check_flow(
+                with self._telemetry.start_span(
+                    "mcpgw.inspect",
+                    attributes={"mcpgw.phase": "request", "mcpgw.server": alias},
+                ) as insp_span:
+                    arg_findings: list[Finding] = inspect_arguments(
                         arguments,
-                        run_prov.fingerprints,
-                        shingle_threshold=self._runs_cfg.shingle_threshold,
+                        max_arg_chars=self._inspection_cfg.max_arg_chars,
                     )
-                    if flow_res.flow_match:
-                        findings_list.append("flow_match")
-                        for src in flow_res.decoded_sources:
-                            findings_list.append(f"flow_decoded:{src}")
-                else:
-                    flow_res = check_flow(
-                        arguments,
-                        FingerprintSet(),
-                        shingle_threshold=self._runs_cfg.shingle_threshold,
+                    for af in arg_findings:
+                        findings_list.append(f"{af.severity}:{af.rule_id}")
+                        self._telemetry.record_inspector_hit(
+                            inspector="argument",
+                            rule_id=af.rule_id,
+                            severity=af.severity,
+                        )
+
+                    if run_ctx.run_id is not None and not run_store_degraded:
+                        try:
+                            run_prov = await self.runs.get_run_provenance(run_ctx.run_id)
+                        except (sqlite3.Error, OSError) as exc:
+                            logger.warning(
+                                "RunStore read error for run_id=%s: %s", run_ctx.run_id, exc
+                            )
+                            run_store_degraded = True
+                            findings_list.append("run_store_unavailable")
+                            if mode == "enforce" and self._should_fail_closed(trust_tier, tags):
+                                state.error_origin = "run_store"
+                                self._telemetry.mark_error(insp_span, "run_store_unavailable")
+                                await self._record_call(
+                                    run_ctx=run_ctx,
+                                    server=alias,
+                                    tool=original_tool,
+                                    args_hash=args_hash,
+                                    labels=None,
+                                    findings=findings_list,
+                                    decision="error",
+                                    reason="error.failclosed",
+                                    rule_id=None,
+                                    policy_version=policy_ver,
+                                    mode=mode,
+                                    would_deny=False,
+                                    start_time=t0,
+                                    trust_tier=trust_tier,
+                                    telemetry_state=state,
+                                )
+                                return _error_result("[mcpgw] error: error.failclosed")
+
+                    if run_prov is not None:
+                        run_labels_set = run_prov.labels
+                        flow_res = check_flow(
+                            arguments,
+                            run_prov.fingerprints,
+                            shingle_threshold=self._runs_cfg.shingle_threshold,
+                        )
+                        if flow_res.flow_match:
+                            findings_list.append("flow_match")
+                            self._telemetry.record_inspector_hit(
+                                inspector="flow",
+                                rule_id="flow_match",
+                                severity="high",
+                            )
+                            for src in flow_res.decoded_sources:
+                                findings_list.append(f"flow_decoded:{src}")
+                    else:
+                        flow_res = check_flow(
+                            arguments,
+                            FingerprintSet(),
+                            shingle_threshold=self._runs_cfg.shingle_threshold,
+                        )
+                    self._telemetry.set_span_attributes(
+                        insp_span,
+                        {
+                            "mcpgw.findings_count": len(arg_findings),
+                            "mcpgw.flow_match": flow_res.flow_match,
+                        },
                     )
 
                 facts = DeepFacts(
@@ -905,30 +1233,50 @@ class GatewayServer:
                     definition_severity=def_sev,
                     binding=run_ctx.binding,
                 )
-                try:
-                    decision = evaluate_deep(self.policy, run_ctx, op, facts, mode=mode)
-                except Exception as exc:
-                    logger.warning("Deep policy error for %s.%s: %s", alias, original_tool, exc)
-                    findings_list.append("policy_engine_unavailable")
-                    if mode == "enforce" and self._tier_is_closed(trust_tier):
-                        await self._record_call(
-                            run_ctx=run_ctx,
-                            server=alias,
-                            tool=original_tool,
-                            args_hash=args_hash,
-                            labels=sorted(run_labels_set) or None,
-                            findings=findings_list,
-                            decision="error",
-                            reason="error.failclosed",
-                            rule_id=None,
-                            policy_version=policy_ver,
-                            mode=mode,
-                            would_deny=False,
-                            start_time=t0,
-                            trust_tier=trust_tier,
+                with self._telemetry.start_span(
+                    "mcpgw.policy",
+                    attributes={
+                        "mcpgw.phase": "deep",
+                        "mcpgw.server": alias,
+                        "mcpgw.tool": original_tool,
+                    },
+                ) as deep_span:
+                    try:
+                        decision = evaluate_deep(self.policy, run_ctx, op, facts, mode=mode)
+                    except Exception as exc:
+                        logger.warning("Deep policy error for %s.%s: %s", alias, original_tool, exc)
+                        self._telemetry.mark_error(deep_span, "policy_engine_unavailable")
+                        findings_list.append("policy_engine_unavailable")
+                        if mode == "enforce" and self._tier_is_closed(trust_tier):
+                            state.error_origin = "policy"
+                            await self._record_call(
+                                run_ctx=run_ctx,
+                                server=alias,
+                                tool=original_tool,
+                                args_hash=args_hash,
+                                labels=sorted(run_labels_set) or None,
+                                findings=findings_list,
+                                decision="error",
+                                reason="error.failclosed",
+                                rule_id=None,
+                                policy_version=policy_ver,
+                                mode=mode,
+                                would_deny=False,
+                                start_time=t0,
+                                trust_tier=trust_tier,
+                                telemetry_state=state,
+                            )
+                            return _error_result("[mcpgw] error: error.failclosed")
+                        decision = Decision(verdict="allow", reason="allow.failopen", rule_id=None)
+                    else:
+                        self._telemetry.set_span_attributes(
+                            deep_span,
+                            {
+                                "mcpgw.decision": decision.verdict,
+                                "mcpgw.reason": decision.reason,
+                                "mcpgw.rule_id": decision.rule_id,
+                            },
                         )
-                        return _error_result("[mcpgw] error: error.failclosed")
-                    decision = Decision(verdict="allow", reason="allow.failopen", rule_id=None)
 
                 if decision.verdict == "deny":
                     await self._record_call(
@@ -946,6 +1294,7 @@ class GatewayServer:
                         would_deny=False,
                         start_time=t0,
                         trust_tier=trust_tier,
+                        telemetry_state=state,
                     )
                     return _error_result(_format_denial(decision))
 
@@ -963,6 +1312,7 @@ class GatewayServer:
                     ttl_s=self._approvals_cfg.ttl_s,
                 )
                 if apr_status == "approved":
+                    self._record_approval_wait(apr_rec, outcome="approved")
                     findings_list.append(f"approval_approved:{apr_rec.id}")
                     decision = Decision(
                         verdict="allow",
@@ -970,6 +1320,7 @@ class GatewayServer:
                         rule_id=decision.rule_id,
                     )
                 elif apr_status == "denied":
+                    self._record_approval_wait(apr_rec, outcome="denied")
                     findings_list.append(f"approval_denied:{apr_rec.id}")
                     await self._record_call(
                         run_ctx=run_ctx,
@@ -986,10 +1337,12 @@ class GatewayServer:
                         would_deny=False,
                         start_time=t0,
                         trust_tier=trust_tier,
+                        telemetry_state=state,
                     )
                     return _error_result(f"[mcpgw] deny: deny.approval_denied (id={apr_rec.id})")
                 else:
                     if apr_status == "pending_created":
+                        self._approval_created_at[apr_rec.id] = time.perf_counter()
                         findings_list.append(f"approval_required:{apr_rec.id}")
                         if self._webhook is not None:
                             await self._webhook.notify(apr_rec)
@@ -1010,6 +1363,7 @@ class GatewayServer:
                         would_deny=False,
                         start_time=t0,
                         trust_tier=trust_tier,
+                        telemetry_state=state,
                     )
                     return _error_result(_format_approval_prompt(decision, apr_rec))
 
@@ -1019,6 +1373,9 @@ class GatewayServer:
                     self.evidence.ping()
                 except (sqlite3.Error, OSError) as exc:
                     logger.warning("EvidenceStore unavailable before call (%s): %s", alias, exc)
+                    state.decision = "error"
+                    state.reason = "error.failclosed"
+                    state.error_origin = "evidence_store"
                     return _error_result("[mcpgw] error: error.failclosed")
 
         meta_dict: dict[str, Any] | None = dict(params.meta) if params.meta is not None else None
@@ -1026,78 +1383,96 @@ class GatewayServer:
         would_deny = (decision.would_deny if decision is not None else False) or pin_would_deny
         is_idempotent = "idempotent" in tags
 
-        try:
-            if mode == "off":
-                result = await upstream.call_tool(
-                    original_tool,
-                    arguments,
-                    meta=meta_dict,
-                    timeout=upstream.timeout_s,
+        upstream_t0 = time.perf_counter()
+        with self._telemetry.start_span(
+            "mcpgw.upstream",
+            attributes={"mcpgw.server": alias, "mcpgw.tool": original_tool},
+        ) as upstream_span:
+            try:
+                if mode == "off":
+                    result = await upstream.call_tool(
+                        original_tool,
+                        arguments,
+                        meta=meta_dict,
+                        timeout=upstream.timeout_s,
+                    )
+                else:
+                    result, resilience_notes = await self._call_upstream_resilient(
+                        alias=alias,
+                        upstream=upstream,
+                        original_tool=original_tool,
+                        arguments=arguments,
+                        meta_dict=meta_dict,
+                        is_idempotent=is_idempotent,
+                    )
+                    findings_list.extend(resilience_notes)
+            except UpstreamTimeout as exc:
+                state.upstream_ms = (time.perf_counter() - upstream_t0) * 1000.0
+                state.error_origin = "upstream"
+                self._telemetry.mark_error(upstream_span, "error.upstream_timeout")
+                await self._record_call(
+                    run_ctx=run_ctx,
+                    server=alias,
+                    tool=original_tool,
+                    args_hash=args_hash,
+                    labels=sorted(run_labels_set) or None,
+                    findings=findings_list or None,
+                    decision="error",
+                    reason="error.upstream_timeout",
+                    rule_id=rule_id,
+                    policy_version=policy_ver,
+                    mode=mode,
+                    would_deny=would_deny,
+                    start_time=t0,
+                    trust_tier=trust_tier,
+                    telemetry_state=state,
                 )
-            else:
-                result, resilience_notes = await self._call_upstream_resilient(
-                    alias=alias,
-                    upstream=upstream,
-                    original_tool=original_tool,
-                    arguments=arguments,
-                    meta_dict=meta_dict,
-                    is_idempotent=is_idempotent,
+                return _error_result(f"[mcpgw] error: error.upstream_timeout ({exc.message})")
+            except UpstreamUnavailable as exc:
+                state.upstream_ms = (time.perf_counter() - upstream_t0) * 1000.0
+                state.error_origin = "upstream"
+                self._telemetry.mark_error(upstream_span, "error.upstream_unavailable")
+                await self._record_call(
+                    run_ctx=run_ctx,
+                    server=alias,
+                    tool=original_tool,
+                    args_hash=args_hash,
+                    labels=sorted(run_labels_set) or None,
+                    findings=findings_list or None,
+                    decision="error",
+                    reason="error.upstream_unavailable",
+                    rule_id=rule_id,
+                    policy_version=policy_ver,
+                    mode=mode,
+                    would_deny=would_deny,
+                    start_time=t0,
+                    trust_tier=trust_tier,
+                    telemetry_state=state,
                 )
-                findings_list.extend(resilience_notes)
-        except UpstreamTimeout as exc:
-            await self._record_call(
-                run_ctx=run_ctx,
-                server=alias,
-                tool=original_tool,
-                args_hash=args_hash,
-                labels=sorted(run_labels_set) or None,
-                findings=findings_list or None,
-                decision="error",
-                reason="error.upstream_timeout",
-                rule_id=rule_id,
-                policy_version=policy_ver,
-                mode=mode,
-                would_deny=would_deny,
-                start_time=t0,
-                trust_tier=trust_tier,
-            )
-            return _error_result(f"[mcpgw] error: error.upstream_timeout ({exc.message})")
-        except UpstreamUnavailable as exc:
-            await self._record_call(
-                run_ctx=run_ctx,
-                server=alias,
-                tool=original_tool,
-                args_hash=args_hash,
-                labels=sorted(run_labels_set) or None,
-                findings=findings_list or None,
-                decision="error",
-                reason="error.upstream_unavailable",
-                rule_id=rule_id,
-                policy_version=policy_ver,
-                mode=mode,
-                would_deny=would_deny,
-                start_time=t0,
-                trust_tier=trust_tier,
-            )
-            return _error_result(f"[mcpgw] error: error.upstream_unavailable ({exc.message})")
-        except UpstreamError as exc:
-            await self._record_call(
-                run_ctx=run_ctx,
-                server=alias,
-                tool=original_tool,
-                args_hash=args_hash,
-                labels=sorted(run_labels_set) or None,
-                findings=findings_list or None,
-                decision="error",
-                reason=exc.code,
-                rule_id=rule_id,
-                policy_version=policy_ver,
-                mode=mode,
-                would_deny=would_deny,
-                start_time=t0,
-                trust_tier=trust_tier,
-            )
-            return _error_result(f"[mcpgw] error: {exc.code} ({exc.message})")
+                return _error_result(f"[mcpgw] error: error.upstream_unavailable ({exc.message})")
+            except UpstreamError as exc:
+                state.upstream_ms = (time.perf_counter() - upstream_t0) * 1000.0
+                state.error_origin = "upstream"
+                self._telemetry.mark_error(upstream_span, exc.code)
+                await self._record_call(
+                    run_ctx=run_ctx,
+                    server=alias,
+                    tool=original_tool,
+                    args_hash=args_hash,
+                    labels=sorted(run_labels_set) or None,
+                    findings=findings_list or None,
+                    decision="error",
+                    reason=exc.code,
+                    rule_id=rule_id,
+                    policy_version=policy_ver,
+                    mode=mode,
+                    would_deny=would_deny,
+                    start_time=t0,
+                    trust_tier=trust_tier,
+                    telemetry_state=state,
+                )
+                return _error_result(f"[mcpgw] error: {exc.code} ({exc.message})")
+            state.upstream_ms = (time.perf_counter() - upstream_t0) * 1000.0
 
         if mode != "off" and op is not None:
             effective_max_chars = (
@@ -1105,17 +1480,30 @@ class GatewayServer:
                 if self.policy.max_result_chars is not None
                 else self._inspection_cfg.max_result_chars or DEFAULT_MAX_RESULT_CHARS
             )
-            result, res_insp = apply_result_inspection(
-                result,
-                max_result_chars=effective_max_chars,
-                on_injection=self._inspection_cfg.on_injection,
-                on_secret=self._inspection_cfg.on_secret,
-                on_oversize=self._inspection_cfg.on_oversize,
-            )
-            for rf in res_insp.findings:
-                findings_list.append(f"{rf.severity}:{rf.rule_id}")
-            if res_insp.modified:
-                findings_list.append(f"result_action:{res_insp.action}")
+            with self._telemetry.start_span(
+                "mcpgw.inspect",
+                attributes={"mcpgw.phase": "result", "mcpgw.server": alias},
+            ) as res_insp_span:
+                result, res_insp = apply_result_inspection(
+                    result,
+                    max_result_chars=effective_max_chars,
+                    on_injection=self._inspection_cfg.on_injection,
+                    on_secret=self._inspection_cfg.on_secret,
+                    on_oversize=self._inspection_cfg.on_oversize,
+                )
+                for rf in res_insp.findings:
+                    findings_list.append(f"{rf.severity}:{rf.rule_id}")
+                    self._telemetry.record_inspector_hit(
+                        inspector="result",
+                        rule_id=rf.rule_id,
+                        severity=rf.severity,
+                    )
+                if res_insp.modified:
+                    findings_list.append(f"result_action:{res_insp.action}")
+                self._telemetry.set_span_attributes(
+                    res_insp_span,
+                    {"mcpgw.findings_count": len(res_insp.findings)},
+                )
 
             added_labels = resolve_result_labels(
                 self.policy,
@@ -1158,6 +1546,7 @@ class GatewayServer:
             would_deny=would_deny,
             start_time=t0,
             trust_tier=trust_tier,
+            telemetry_state=state,
         )
         if not recorded:
             return _error_result("[mcpgw] error: error.failclosed")
@@ -1197,9 +1586,23 @@ class GatewayServer:
             except Exception as exc:
                 logger.warning("Periodic upstream health poll failed: %s", exc)
 
+    async def _periodic_checkpoint_loop(self) -> None:
+        interval = max(0.5, self._evidence_cfg.checkpoint_interval_s)
+        while True:
+            await asyncio.sleep(interval)
+            await self._maybe_checkpoint(force=True)
+
+    async def _periodic_langfuse_flush_loop(self) -> None:
+        interval = max(0.2, self._obs_cfg.flush_interval_s)
+        while True:
+            await asyncio.sleep(interval)
+            if self._langfuse is not None:
+                with contextlib.suppress(Exception):
+                    await self._langfuse.flush()
+
     @asynccontextmanager
     async def lifespan_context(self) -> AsyncIterator[GatewayServer]:
-        """Start upstreams, run periodic refresh/health loops, and clean up on exit."""
+        """Start upstreams, run periodic refresh/health/checkpoint loops, and clean up on exit."""
         await self.registry.start_all()
         self._refresh_task = asyncio.create_task(
             self._periodic_refresh_loop(),
@@ -1209,16 +1612,44 @@ class GatewayServer:
             self._periodic_health_loop(),
             name="mcpgw-upstream-health",
         )
+        if self._signing_key is not None and self._evidence_cfg.checkpoint_interval_s > 0:
+            self._checkpoint_task = asyncio.create_task(
+                self._periodic_checkpoint_loop(),
+                name="mcpgw-evidence-checkpoint",
+            )
+        if self._langfuse is not None and self._obs_cfg.flush_interval_s > 0:
+            self._langfuse_flush_task = asyncio.create_task(
+                self._periodic_langfuse_flush_loop(),
+                name="mcpgw-langfuse-flush",
+            )
         try:
             yield self
         finally:
-            for task in (self._refresh_task, self._health_task):
+            for task in (
+                self._refresh_task,
+                self._health_task,
+                self._checkpoint_task,
+                self._langfuse_flush_task,
+            ):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
             self._refresh_task = None
             self._health_task = None
+            self._checkpoint_task = None
+            self._langfuse_flush_task = None
+            await self._maybe_checkpoint(force=True)
+            if self._langfuse is not None:
+                with contextlib.suppress(Exception):
+                    if self._owns_langfuse:
+                        await self._langfuse.close()
+                    else:
+                        await self._langfuse.flush()
+            if self._owns_telemetry:
+                self._telemetry.shutdown()
+            else:
+                self._telemetry.force_flush()
             await self.registry.close_all()
             if self._owns_evidence:
                 self.evidence.close()
