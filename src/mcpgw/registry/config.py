@@ -37,6 +37,39 @@ class PinsConfig(BaseModel):
     quarantine_severity: Literal["low", "medium", "high", "critical"] | None = "high"
 
 
+class RunsConfig(BaseModel):
+    """Run-scoped provenance & idle-window binding configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    idle_window_s: float = Field(default=900.0, gt=0)
+    ttl_s: float = Field(default=86_400.0, gt=0)
+    max_fingerprints: int = Field(default=50_000, gt=0)
+    shingle_threshold: float = Field(default=0.2, gt=0, le=1.0)
+
+
+class InspectionConfig(BaseModel):
+    """Configuration for argument and result inspectors."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_arg_chars: int = Field(default=16_384, gt=0)
+    max_result_chars: int = Field(default=32_768, gt=0)
+    on_injection: Literal["pass", "redact", "truncate", "quarantine_result"] = "pass"
+    on_secret: Literal["pass", "redact", "truncate", "quarantine_result"] = "redact"
+    on_oversize: Literal["pass", "redact", "truncate", "quarantine_result"] = "truncate"
+
+
+class FailureModesConfig(BaseModel):
+    """Fail-closed / fail-open policy per server trust tier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    high: Literal["closed", "open"] = "closed"
+    medium: Literal["closed", "open"] = "closed"
+    low: Literal["closed", "open"] = "open"
+
+
 class StorageConfig(BaseModel):
     """Storage configuration block."""
 
@@ -148,8 +181,9 @@ class GatewayConfig(BaseModel):
     identities: list[IdentityConfig] = Field(default_factory=list)
     policy_file: str | None = None
     pins: PinsConfig | None = None
-    runs: dict[str, Any] | None = None
-    failure_modes: dict[str, Any] | None = None
+    runs: RunsConfig | None = None
+    inspection: InspectionConfig | None = None
+    failure_modes: FailureModesConfig | None = None
 
     @model_validator(mode="after")
     def _validate_unique_aliases_and_identities(self) -> GatewayConfig:

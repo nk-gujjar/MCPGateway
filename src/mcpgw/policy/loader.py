@@ -11,7 +11,15 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from mcpgw.inspect.models import Severity
-from mcpgw.policy.models import LimitRule, Policy, PolicyMatch, PolicyRule, PolicyWhen
+from mcpgw.policy.models import (
+    BindingLevel,
+    LabelRule,
+    LimitRule,
+    Policy,
+    PolicyMatch,
+    PolicyRule,
+    PolicyWhen,
+)
 
 
 class PolicyError(ValueError):
@@ -24,6 +32,7 @@ class DefaultsModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     decision: Literal["allow", "deny"] = "deny"
+    max_result_chars: int | None = Field(default=None, gt=0)
 
 
 class PolicyMatchModel(BaseModel):
@@ -69,10 +78,24 @@ class PolicyWhenModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     definition_severity_gte: Severity | None = None
+    argument_severity_gte: Severity | None = None
+    result_severity_gte: Severity | None = None
+    labels_all: list[str] = Field(default_factory=list)
+    labels_any: list[str] = Field(default_factory=list)
+    flow_match: bool | None = None
+    min_binding: BindingLevel | None = None
 
     def to_when(self) -> PolicyWhen:
         """Convert to immutable PolicyWhen dataclass."""
-        return PolicyWhen(definition_severity_gte=self.definition_severity_gte)
+        return PolicyWhen(
+            definition_severity_gte=self.definition_severity_gte,
+            argument_severity_gte=self.argument_severity_gte,
+            result_severity_gte=self.result_severity_gte,
+            labels_all=tuple(self.labels_all),
+            labels_any=tuple(self.labels_any),
+            flow_match=self.flow_match,
+            min_binding=self.min_binding,
+        )
 
 
 class PolicyRuleModel(BaseModel):
@@ -100,11 +123,12 @@ class LimitRuleModel(BaseModel):
 
 
 class LabelRuleModel(BaseModel):
-    """Result labeling rule (parsed for schema compatibility; enforced in Phase 4)."""
+    """Result labeling rule in policy.yaml."""
 
     model_config = ConfigDict(extra="forbid")
 
     match: PolicyMatchModel
+    when: PolicyWhenModel | None = None
     add: list[str] = Field(default_factory=list)
 
 
@@ -204,6 +228,14 @@ def parse_policy_text(raw_text: str, *, source_name: str = "<policy>") -> Policy
         )
         for r in model.rules
     )
+    labels = tuple(
+        LabelRule(
+            match=lbl.match.to_match(),
+            add=tuple(lbl.add),
+            when=lbl.when.to_when() if lbl.when is not None else None,
+        )
+        for lbl in model.labels
+    )
     tags = tuple((pattern, frozenset(tag_list)) for pattern, tag_list in model.tags.items())
     limits = tuple(
         LimitRule(
@@ -219,8 +251,10 @@ def parse_policy_text(raw_text: str, *, source_name: str = "<policy>") -> Policy
         policy_version=_canonical_policy_version(model),
         default_decision=model.defaults.decision,
         tags=tags,
+        labels=labels,
         rules=rules,
         limits=limits,
+        max_result_chars=model.defaults.max_result_chars,
     )
 
 

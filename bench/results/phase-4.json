@@ -1,0 +1,28 @@
+{
+  "phase": 4,
+  "generated_at": "2026-12-12T16:43:50.038048+00:00",
+  "versions": {
+    "mcpgw": "0.0.1",
+    "mcp": "2.3.0"
+  },
+  "deep_path_10kb": {
+    "iterations": 500,
+    "arg_bytes": 10240,
+    "run_fingerprints": 4241,
+    "p50_ms": 5.9087,
+    "p95_ms": 6.4467,
+    "p99_ms": 7.228
+  },
+  "benign_workflows": {
+    "total_traces": 24,
+    "false_blocks": 0,
+    "ask_count": 0,
+    "ask_rate": 0.0,
+    "false_block_rate": 0.0
+  },
+  "known_bypasses": [
+    "KB-01 (S3 paraphrase)",
+    "KB-02 (S5 split-call)",
+    "KB-03 (weak binding ambiguity)"
+  ]
+}

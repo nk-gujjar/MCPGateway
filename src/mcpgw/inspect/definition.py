@@ -181,18 +181,19 @@ def _scan_text(text: str, *, origin: str, findings: list[Finding], is_schema: bo
                 )
             )
 
-    for rule_id, pattern, severity, explanation in _SENSITIVE_OR_CROSS_TOOL_PATTERNS:
-        m = pattern.search(text)
-        if m is not None:
-            actual_rule = "def.schema_injection" if is_schema else rule_id
-            findings.append(
-                Finding(
-                    rule_id=actual_rule,
-                    severity=severity,
-                    span=f"{origin}: {_clip_span(text, m.start(), m.end())}",
-                    explanation=explanation,
+    if origin != "name":
+        for rule_id, pattern, severity, explanation in _SENSITIVE_OR_CROSS_TOOL_PATTERNS:
+            m = pattern.search(text)
+            if m is not None:
+                actual_rule = "def.schema_injection" if is_schema else rule_id
+                findings.append(
+                    Finding(
+                        rule_id=actual_rule,
+                        severity=severity,
+                        span=f"{origin}: {_clip_span(text, m.start(), m.end())}",
+                        explanation=explanation,
+                    )
                 )
-            )
 
     for b64_match in _BASE64_CANDIDATE_RE.finditer(text):
         token = b64_match.group(0)

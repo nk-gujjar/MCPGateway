@@ -1,10 +1,32 @@
 version: 1
 defaults:
   decision: deny
+  max_result_chars: 32768
 tags:
+  "sink.*": [egress]
   "fs.write_*": [write]
   "fs.edit_*": [write]
+labels:
+  - match: { server: fs, tool: "read_*" }
+    add: [private]
+  - match: { trust_tier: low }
+    add: [untrusted]
+  - match: { any: true }
+    when: { result_severity_gte: high }
+    add: [untrusted]
 rules:
+  - id: block-quarantined-inspector
+    match: { any: true }
+    when: { definition_severity_gte: high }
+    decision: deny
+  - id: trifecta
+    match: { tag: egress }
+    when: { labels_all: [private, untrusted] }
+    decision: deny
+  - id: direct-flow
+    match: { tag: egress }
+    when: { flow_match: true }
+    decision: ask
   - id: allow-fs-reads
     match: { group: engineers, server: fs, tool: "read_*" }
     decision: allow
@@ -20,10 +42,9 @@ rules:
   - id: allow-time
     match: { group: engineers, server: time }
     decision: allow
-  - id: block-quarantined-inspector
-    match: { any: true }
-    when: { definition_severity_gte: high }
-    decision: deny
+  - id: allow-sink
+    match: { group: engineers, tag: egress }
+    decision: allow
 limits:
   - id: agents-rate
     match: { group: agents }
