@@ -81,3 +81,13 @@ This file records design choices not covered by the specification, pinned depend
 3. **High-entropy token boundaries (`[A-Za-z0-9_-]{8,}`) and class diversity filter:** Splitting tokens on URL/key punctuation (`=`, `?`, `:`, `/`, whitespace) ensures embedded secrets (e.g., `?q=CANARY-KEY-0001` or `data:sk_...`) are extracted cleanly while ordinary lowercase snake_case identifiers (`customer_id`) are ignored unless digits/mixed classes raise entropy.
 4. **Fast-path/deep-path split on `PolicyWhen.requires_deep_path`:** `evaluate_fast` skips `labels_all`, `labels_any`, `flow_match`, and `argument_severity_gte` rules while raising `needs_inspection = True`, allowing `tools/list` and non-sink fast reads (`fs__read_file`) to avoid body inspection and SQLite provenance reads before returning `evaluate_deep` control on tagged sinks or flagged calls.
 5. **Known bypasses documented (`docs/KNOWN_BYPASSES.md`):** Paraphrased exfiltration (`S3`, `KB-01`) and split-call sub-8-character canary fragmentation (`S5`, `KB-02`) are encoded as `strict=True` `xfail` regression tests and documented alongside weak-binding tradeoffs (`KB-03`).
+
+---
+
+## Phase 5
+
+### Decisions & Design Choices
+1. **`ask` visibility in `tools/list` and real approval flow:** Now that Phase 5 implements the `approvals` store, `evaluate_fast` and `evaluate_deep` return `verdict="ask"` (`ask_not_implemented=False`), `tools/list` keeps `ask`-gated tools callable, and `_on_call_tool` issues an `ApprovalRecord` (`apr_...`) + redacted Slack webhook notification rather than unconditionally rejecting with `ask_not_implemented`.
+2. **Retained reverse route table (`UpstreamRegistry._known_reverse_map`):** When an upstream fails health checks or opens its circuit breaker, `UpstreamRegistry.refresh()` omits it from `_catalog.tools` (`tools/list`) while preserving `_known_reverse_map` so direct calls return `error.upstream_unavailable` rather than `deny.unknown_tool`.
+3. **Failure-mode matrix implementation:** `high`/`medium` tiers (`closed` by default) block before upstream execution when `EvidenceStore` is unreachable and fail closed on policy or `RunStore` errors; `low` tier (`open` by default) degrades `RunStore` to weak/flagged mode and buffers evidence entries in a bounded 1,000-item deque until SQLite recovers.
+4. **Budget & loop boundaries:** `calls_per_run`, `calls_per_tool`, and `loop_threshold` allow calls `1..N` (`0..N-1` prior hits) and deny the `(N+1)`-th call (`deny.budget` / `deny.loop`) in both `enforce` and `audit` (`would_deny=True`) modes.

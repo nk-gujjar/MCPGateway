@@ -126,8 +126,8 @@ def test_p2_u_02_first_match_wins() -> None:
     assert dec.rule_id == "deny-first"
 
 
-def test_p2_u_03_no_match_default_deny_and_ask_enforced_as_deny() -> None:
-    """P2-U-03: Unmatched ops return deny.default; ask is enforced as deny in Phase 2."""
+def test_p2_u_03_no_match_default_deny_and_ask_verdict() -> None:
+    """P2-U-03: Unmatched ops return deny.default; ask rules return verdict='ask'."""
     policy = Policy(
         version=1,
         policy_version="a" * 12,
@@ -139,10 +139,10 @@ def test_p2_u_03_no_match_default_deny_and_ask_enforced_as_deny() -> None:
     assert unmatched.rule_id is None
 
     asked = evaluate_fast(policy, _ctx(), Operation("tools/call", "fs", "delete_file"))
-    assert asked.verdict == "deny"
+    assert asked.verdict == "ask"
     assert asked.reason == "ask.rule"
     assert asked.rule_id == "ask-delete"
-    assert asked.ask_not_implemented is True
+    assert asked.ask_not_implemented is False
 
 
 @pytest.mark.parametrize(
@@ -526,7 +526,7 @@ async def test_bearer_middleware_and_gateway_enforce_in_process(tmp_path: Path) 
             async with ClientSession(s2c_r, c2s_w) as client:
                 await client.initialize()
                 listed = {t.name for t in (await client.list_tools()).tools}
-                assert listed == {"s__ok"}
+                assert listed == {"s__ok", "s__askme"}
                 assert not (await client.call_tool("s__ok", {"a": 1})).is_error
                 ask_res = await client.call_tool("s__askme", {})
                 assert ask_res.is_error

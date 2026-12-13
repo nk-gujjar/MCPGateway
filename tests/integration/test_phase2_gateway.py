@@ -264,7 +264,7 @@ async def test_p2_i_04_denied_tools_filtered_and_rejected_on_direct_call(
         assert "fs__read_file" in listed_names
         assert "collide__read_file" in listed_names
         assert "fs__write_file" not in listed_names
-        assert "collide__list" not in listed_names
+        assert "collide__list" in listed_names
         assert "collide__search" not in listed_names
 
         # Allowed call
@@ -279,10 +279,11 @@ async def test_p2_i_04_denied_tools_filtered_and_rejected_on_direct_call(
         assert "deny.rule" in _first_text(r_deny)
         assert "deny-fs-writes" in _first_text(r_deny)
 
-        # Direct call to ask rule (enforced as deny in Phase 2)
+        # Direct call to ask rule creates a pending approval and returns approval prompt
         r_ask = await gw.call_tool("collide__list", {"dir": "."})
         assert r_ask.is_error
         assert "ask.rule" in _first_text(r_ask)
+        assert "approval required" in _first_text(r_ask)
 
     store = EvidenceStore(db_path)
     try:
@@ -290,8 +291,8 @@ async def test_p2_i_04_denied_tools_filtered_and_rejected_on_direct_call(
         assert len(rows) == 3
         assert rows[0].decision == "allow"
         assert rows[1].decision == "deny" and rows[1].reason == "deny.rule"
-        assert rows[2].decision == "deny" and rows[2].reason == "ask.rule"
-        assert rows[2].findings is not None and "ask_not_implemented" in rows[2].findings
+        assert rows[2].decision == "ask" and rows[2].reason == "ask.rule"
+        assert rows[2].findings is not None and "approval_required:" in rows[2].findings
         assert store.verify_chain().ok
     finally:
         store.close()

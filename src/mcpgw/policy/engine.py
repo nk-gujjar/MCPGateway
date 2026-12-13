@@ -132,6 +132,18 @@ def _limit_bucket_key(identity: str, limit_id: str) -> str:
     return f"{identity}:{limit_id}"
 
 
+def _run_budget_key(ctx: RunContext, limit_id: str) -> str:
+    return f"{limit_id}:{ctx.run_id or ctx.identity}"
+
+
+def _tool_budget_key(ctx: RunContext, op: Operation, limit_id: str) -> str:
+    return f"{limit_id}:{ctx.run_id or ctx.identity}:{op.server}:{op.tool}"
+
+
+def _loop_key(ctx: RunContext, op: Operation, limit_id: str) -> str:
+    return f"{limit_id}:{ctx.run_id or ctx.identity}:{op.server}:{op.tool}:{op.args_hash or ''}"
+
+
 def evaluate_registration_quarantine(
     policy: Policy,
     *,
@@ -221,11 +233,11 @@ def _finalize_decision(
 
     if raw_verdict == "ask":
         return Decision(
-            verdict="deny",
+            verdict="ask",
             reason=raw_reason,
             rule_id=matched_rule_id,
             needs_inspection=needs_inspection,
-            ask_not_implemented=True,
+            ask_not_implemented=False,
         )
 
     return Decision(
@@ -254,15 +266,42 @@ def evaluate_fast(
         for limit in policy.limits:
             if not matches_rule(limit.match, ctx, op):
                 continue
-            key = _limit_bucket_key(ctx.identity, limit.id)
-            state = counters.get_bucket(key, burst=limit.burst, now=now)
-            _, allowed = bucket_take(
-                state,
-                now=now,
-                rate_per_s=limit.rate_per_s,
-                burst=limit.burst,
-            )
-            if not allowed:
+            limit_reason: str | None = None
+            if limit.calls_per_minute is not None:
+                key = _limit_bucket_key(ctx.identity, limit.id)
+                state = counters.get_bucket(key, burst=limit.burst, now=now)
+                _, allowed = bucket_take(
+                    state,
+                    now=now,
+                    rate_per_s=limit.rate_per_s,
+                    burst=limit.burst,
+                )
+                if not allowed:
+                    limit_reason = "deny.rate_limit"
+
+            if limit_reason is None and limit.calls_per_run is not None:
+                run_key = _run_budget_key(ctx, limit.id)
+                if counters.get_run_count(run_key) >= limit.calls_per_run:
+                    limit_reason = "deny.budget"
+
+            if limit_reason is None and limit.calls_per_tool is not None:
+                tool_key = _tool_budget_key(ctx, op, limit.id)
+                if counters.get_tool_count(tool_key) >= limit.calls_per_tool:
+                    limit_reason = "deny.budget"
+
+            if (
+                limit_reason is None
+                and limit.loop_threshold is not None
+                and limit.loop_window_s is not None
+                and op.args_hash is not None
+            ):
+                l_key = _loop_key(ctx, op, limit.id)
+                cutoff = now - limit.loop_window_s
+                recent = tuple(ts for ts in counters.get_loop_timestamps(l_key) if ts >= cutoff)
+                if len(recent) >= limit.loop_threshold:
+                    limit_reason = "deny.loop"
+
+            if limit_reason is not None:
                 if mode == "audit":
                     return Decision(
                         verdict="allow",
@@ -272,7 +311,7 @@ def evaluate_fast(
                     )
                 return Decision(
                     verdict="deny",
-                    reason="deny.rate_limit",
+                    reason=limit_reason,
                     rule_id=limit.id,
                 )
 
@@ -372,13 +411,29 @@ def consume_limits(
     for limit in policy.limits:
         if not matches_rule(limit.match, ctx, op):
             continue
-        key = _limit_bucket_key(ctx.identity, limit.id)
-        state = updated.get_bucket(key, burst=limit.burst, now=now)
-        next_state, _ = bucket_take(
-            state,
-            now=now,
-            rate_per_s=limit.rate_per_s,
-            burst=limit.burst,
-        )
-        updated = updated.with_bucket(key, next_state)
+        if limit.calls_per_minute is not None:
+            key = _limit_bucket_key(ctx.identity, limit.id)
+            state = updated.get_bucket(key, burst=limit.burst, now=now)
+            next_state, _ = bucket_take(
+                state,
+                now=now,
+                rate_per_s=limit.rate_per_s,
+                burst=limit.burst,
+            )
+            updated = updated.with_bucket(key, next_state)
+        if limit.calls_per_run is not None:
+            run_key = _run_budget_key(ctx, limit.id)
+            updated = updated.with_run_count(run_key, updated.get_run_count(run_key) + 1)
+        if limit.calls_per_tool is not None:
+            tool_key = _tool_budget_key(ctx, op, limit.id)
+            updated = updated.with_tool_count(tool_key, updated.get_tool_count(tool_key) + 1)
+        if (
+            limit.loop_threshold is not None
+            and limit.loop_window_s is not None
+            and op.args_hash is not None
+        ):
+            l_key = _loop_key(ctx, op, limit.id)
+            cutoff = now - limit.loop_window_s
+            pruned = tuple(ts for ts in updated.get_loop_timestamps(l_key) if ts >= cutoff)
+            updated = updated.with_loop_timestamps(l_key, (*pruned, now))
     return updated

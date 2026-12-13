@@ -39,3 +39,6 @@ bench-p3:
 
 bench-p4:
 	$(UV) run python bench/phase4.py
+
+bench-p5:
+	$(UV) run python bench/phase5.py

@@ -314,9 +314,9 @@ rules:
     dec_flow = evaluate_deep(
         policy, ctx_med, op_sink, DeepFacts(run_labels=frozenset({"private"}), flow_match=True)
     )
-    assert dec_flow.verdict == "deny"
+    assert dec_flow.verdict == "ask"
     assert dec_flow.reason == "ask.flow"
-    assert dec_flow.ask_not_implemented is True
+    assert dec_flow.ask_not_implemented is False
 
     # Min binding requirement
     op_exec = Operation("tools/call", "exec", "run", tags=frozenset({"execute"}))

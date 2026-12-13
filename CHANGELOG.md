@@ -2,6 +2,13 @@
 
 All notable changes to `mcpgw` are documented in this file.
 
+## [0.5.0] - Phase 5 (Approvals, budgets, and resilience)
+- Implemented `mcpgw.approvals` (SQLite WAL `ApprovalStore` supporting single-use `call`, `run`, and `window` scopes, prior denial persistence, expiry, `redact_args_preview` scrubber, and async Slack-compatible `WebhookNotifier` with bounded retries).
+- Added `mcpgw approvals list`, `mcpgw approvals approve ID --scope call|run|window`, and `mcpgw approvals deny ID` CLI commands with `admin` evidence logging.
+- Extended `mcpgw.policy` (`mypy` strict) with `calls_per_run`, `calls_per_tool`, and repeated-call `loop_threshold`/`loop_window_s` limits (`deny.budget`, `deny.loop`) alongside native `verdict="ask"` handling.
+- Implemented per-upstream `CircuitBreaker` (`closed`/`open`/`half_open` single-probe), bounded retries restricted to `idempotent`-tagged tools, active `UpstreamRegistry.poll_health()` removal/restoration on recovery, and configurable fail-closed / fail-open handling (`policy`, `RunStore`, `EvidenceStore` bounded queue).
+- Added Phase 5 unit, fault-injection, webhook, circuit-breaker, 200-concurrent-call chaos, and overhead benchmark tests (`bench/phase5.py` -> `bench/results/phase-5.json`).
+
 ## [0.4.0] - Phase 4 (Run context, provenance, and argument/result inspectors)
 - Implemented `mcpgw.provenance` (`mypy` strict): pure text normalization (NFKC, zero-width strip, lowercase, whitespace collapse), bounded percent/base64 decoding, hashed 12-char shingles + high-entropy tokens, `check_flow`, and SQLite WAL `RunStore` (`runs`, cascading `run_labels`, TTL expiration, and 50,000-fingerprint/run cap).
 - Added client-supplied `medium` binding (`X-MCPGW-Run-Id` HTTP header or `_meta["mcpgw/run_id"]`) and identity + `idle_window_s` derived `weak` binding, plus `RunsConfig`, `InspectionConfig`, and `FailureModesConfig` in `GatewayConfig`.

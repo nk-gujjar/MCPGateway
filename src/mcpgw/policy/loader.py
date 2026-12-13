@@ -110,16 +110,33 @@ class PolicyRuleModel(BaseModel):
 
 
 class LimitRuleModel(BaseModel):
-    """Rate/budget limit rule in policy.yaml."""
+    """Rate/budget/loop limit rule in policy.yaml."""
 
     model_config = ConfigDict(extra="forbid")
 
     id: str | None = None
     match: PolicyMatchModel
-    calls_per_minute: int = Field(gt=0)
+    calls_per_minute: int | None = Field(default=None, gt=0)
     calls_per_run: int | None = Field(default=None, gt=0)
+    calls_per_tool: int | None = Field(default=None, gt=0)
     loop_window_s: float | None = Field(default=None, gt=0)
     loop_threshold: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_limits_present(self) -> LimitRuleModel:
+        if (self.loop_window_s is None) != (self.loop_threshold is None):
+            raise ValueError("loop_window_s and loop_threshold must be specified together")
+        if (
+            self.calls_per_minute is None
+            and self.calls_per_run is None
+            and self.calls_per_tool is None
+            and self.loop_threshold is None
+        ):
+            raise ValueError(
+                "limit block must set at least one of calls_per_minute, calls_per_run, "
+                "calls_per_tool, or loop_window_s/loop_threshold"
+            )
+        return self
 
 
 class LabelRuleModel(BaseModel):
@@ -242,6 +259,10 @@ def parse_policy_text(raw_text: str, *, source_name: str = "<policy>") -> Policy
             id=lim.id or f"limit-{idx}",
             match=lim.match.to_match(),
             calls_per_minute=lim.calls_per_minute,
+            calls_per_run=lim.calls_per_run,
+            calls_per_tool=lim.calls_per_tool,
+            loop_window_s=lim.loop_window_s,
+            loop_threshold=lim.loop_threshold,
         )
         for idx, lim in enumerate(model.limits)
     )

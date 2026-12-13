@@ -1,4 +1,4 @@
-"""Pure data structures for policy evaluation and rate limiting."""
+"""Pure data structures for policy evaluation, rate limits, budgets, and loop detection."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ class Operation:
     tags: frozenset[str] = field(default_factory=frozenset)
     trust_tier: str = "medium"
     definition_severity: Severity | None = None
+    args_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -46,9 +47,12 @@ class Bucket:
 
 @dataclass(frozen=True)
 class Counters:
-    """Immutable snapshot of per-identity rate-limit buckets."""
+    """Immutable snapshot of rate-limit, budget, and loop-detection state."""
 
     buckets: Mapping[str, Bucket] = field(default_factory=dict)
+    run_calls: Mapping[str, int] = field(default_factory=dict)
+    tool_calls: Mapping[str, int] = field(default_factory=dict)
+    loop_timestamps: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
 
     def get_bucket(self, key: str, *, burst: int, now: float) -> Bucket:
         """Return an existing bucket or a full initial bucket at ``now``."""
@@ -61,7 +65,57 @@ class Counters:
         """Return a new Counters snapshot with ``key`` updated."""
         updated = dict(self.buckets)
         updated[key] = bucket
-        return Counters(buckets=updated)
+        return Counters(
+            buckets=updated,
+            run_calls=self.run_calls,
+            tool_calls=self.tool_calls,
+            loop_timestamps=self.loop_timestamps,
+        )
+
+    def get_run_count(self, key: str) -> int:
+        """Return recorded call count for a run-budget key."""
+        return self.run_calls.get(key, 0)
+
+    def with_run_count(self, key: str, value: int) -> Counters:
+        """Return updated Counters with incremented run budget count."""
+        updated = dict(self.run_calls)
+        updated[key] = value
+        return Counters(
+            buckets=self.buckets,
+            run_calls=updated,
+            tool_calls=self.tool_calls,
+            loop_timestamps=self.loop_timestamps,
+        )
+
+    def get_tool_count(self, key: str) -> int:
+        """Return recorded call count for a per-tool budget key."""
+        return self.tool_calls.get(key, 0)
+
+    def with_tool_count(self, key: str, value: int) -> Counters:
+        """Return updated Counters with incremented per-tool count."""
+        updated = dict(self.tool_calls)
+        updated[key] = value
+        return Counters(
+            buckets=self.buckets,
+            run_calls=self.run_calls,
+            tool_calls=updated,
+            loop_timestamps=self.loop_timestamps,
+        )
+
+    def get_loop_timestamps(self, key: str) -> tuple[float, ...]:
+        """Return recorded call timestamps for a repeated-call loop key."""
+        return self.loop_timestamps.get(key, ())
+
+    def with_loop_timestamps(self, key: str, timestamps: tuple[float, ...]) -> Counters:
+        """Return updated Counters with loop timestamps for ``key``."""
+        updated = dict(self.loop_timestamps)
+        updated[key] = timestamps
+        return Counters(
+            buckets=self.buckets,
+            run_calls=self.run_calls,
+            tool_calls=self.tool_calls,
+            loop_timestamps=updated,
+        )
 
 
 @dataclass(frozen=True)
@@ -120,21 +174,25 @@ class LabelRule:
 
 @dataclass(frozen=True)
 class LimitRule:
-    """Rate-limit rule keyed by identity."""
+    """Rate, budget, and loop-detection limit rule."""
 
     id: str
     match: PolicyMatch
-    calls_per_minute: int
+    calls_per_minute: int | None = None
+    calls_per_run: int | None = None
+    calls_per_tool: int | None = None
+    loop_window_s: float | None = None
+    loop_threshold: int | None = None
 
     @property
     def rate_per_s(self) -> float:
         """Sustained refill rate in tokens per second."""
-        return self.calls_per_minute / 60.0
+        return (self.calls_per_minute or 0) / 60.0
 
     @property
     def burst(self) -> int:
         """Maximum token capacity."""
-        return self.calls_per_minute
+        return self.calls_per_minute or 0
 
 
 @dataclass(frozen=True)

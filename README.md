@@ -2,7 +2,7 @@
 
 A verifiable MCP gateway: one MCP endpoint in front of every MCP server a client uses, with run-scoped provenance, tool definition pinning, policy enforcement, and signed hash-chained evidence.
 
-> **Status:** Phase 4 (Run-scoped provenance, deep-path policy, and argument/result inspectors). Human approvals (`ask` workflow), signed evidence checkpoints, and OTel/Langfuse telemetry are added in Phases 5–6.
+> **Status:** Phase 5 (Approvals, budgets/loop limits, circuit breakers, idempotent retries, and failure modes). Signed evidence checkpoints and OTel/Langfuse telemetry are added in Phase 6.
 
 ## Scope Notes (v1 / Phase 2)
 
@@ -43,6 +43,11 @@ uv run mcpgw evidence verify --db ./mcpgw.db
 uv run mcpgw pins list --db ./mcpgw.db
 uv run mcpgw pins diff server__tool --db ./mcpgw.db
 uv run mcpgw pins approve server__tool --db ./mcpgw.db
+
+# Review and decide pending human-in-the-loop approvals
+uv run mcpgw approvals list --db ./mcpgw.db
+uv run mcpgw approvals approve apr_1234567890ab --scope call --db ./mcpgw.db
+uv run mcpgw approvals deny apr_1234567890ab --db ./mcpgw.db
 ```
 
 ## Layout
