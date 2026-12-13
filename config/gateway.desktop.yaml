@@ -15,7 +15,8 @@ observability:
   langfuse_base_url_env: LANGFUSE_BASE_URL
   langfuse_public_key_env: LANGFUSE_PUBLIC_KEY
   langfuse_secret_key_env: LANGFUSE_SECRET_KEY
-  batch_size: 10
+  batch_size: 1
+  flush_interval_s: 2.0
 servers:
   - alias: fs
     transport: stdio

@@ -372,6 +372,7 @@ class GatewayServer:
         self._refresh_task: asyncio.Task[None] | None = None
         self._health_task: asyncio.Task[None] | None = None
         self._checkpoint_task: asyncio.Task[None] | None = None
+        self._langfuse_flush_task: asyncio.Task[None] | None = None
         self._checkpoint_lock = asyncio.Lock()
         self._approval_created_at: dict[str, float] = {}
 
@@ -1591,6 +1592,14 @@ class GatewayServer:
             await asyncio.sleep(interval)
             await self._maybe_checkpoint(force=True)
 
+    async def _periodic_langfuse_flush_loop(self) -> None:
+        interval = max(0.2, self._obs_cfg.flush_interval_s)
+        while True:
+            await asyncio.sleep(interval)
+            if self._langfuse is not None:
+                with contextlib.suppress(Exception):
+                    await self._langfuse.flush()
+
     @asynccontextmanager
     async def lifespan_context(self) -> AsyncIterator[GatewayServer]:
         """Start upstreams, run periodic refresh/health/checkpoint loops, and clean up on exit."""
@@ -1608,10 +1617,20 @@ class GatewayServer:
                 self._periodic_checkpoint_loop(),
                 name="mcpgw-evidence-checkpoint",
             )
+        if self._langfuse is not None and self._obs_cfg.flush_interval_s > 0:
+            self._langfuse_flush_task = asyncio.create_task(
+                self._periodic_langfuse_flush_loop(),
+                name="mcpgw-langfuse-flush",
+            )
         try:
             yield self
         finally:
-            for task in (self._refresh_task, self._health_task, self._checkpoint_task):
+            for task in (
+                self._refresh_task,
+                self._health_task,
+                self._checkpoint_task,
+                self._langfuse_flush_task,
+            ):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -1619,6 +1638,7 @@ class GatewayServer:
             self._refresh_task = None
             self._health_task = None
             self._checkpoint_task = None
+            self._langfuse_flush_task = None
             await self._maybe_checkpoint(force=True)
             if self._langfuse is not None:
                 with contextlib.suppress(Exception):

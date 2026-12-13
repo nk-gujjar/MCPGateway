@@ -120,6 +120,7 @@ class ObservabilityConfig(BaseModel):
     langfuse_public_key_env: str = "LANGFUSE_PUBLIC_KEY"
     langfuse_secret_key_env: str = "LANGFUSE_SECRET_KEY"
     batch_size: int = Field(default=20, gt=0)
+    flush_interval_s: float = Field(default=5.0, gt=0)
 
 
 class StorageConfig(BaseModel):
