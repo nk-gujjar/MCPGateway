@@ -2,7 +2,7 @@
 
 A verifiable MCP gateway: one MCP endpoint in front of every MCP server a client uses, with run-scoped provenance, tool definition pinning, policy enforcement, and signed hash-chained evidence.
 
-> **Status:** Phase 3 (Tool definition pinning, quarantine, and pure definition inspector). Run-scoped provenance labels/flow checks, human approvals (`ask`), and signed checkpoints are added in Phases 4–6.
+> **Status:** Phase 4 (Run-scoped provenance, deep-path policy, and argument/result inspectors). Human approvals (`ask` workflow), signed evidence checkpoints, and OTel/Langfuse telemetry are added in Phases 5–6.
 
 ## Scope Notes (v1 / Phase 2)
 

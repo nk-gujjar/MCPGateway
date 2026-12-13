@@ -1,4 +1,4 @@
-"""Gateway MCP server aggregating upstreams with identity, policy, and evidence."""
+"""Gateway MCP server aggregating upstreams with identity, policy, pins, and provenance."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import json
 import logging
+import sqlite3
 import time
+import uuid
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -27,21 +29,37 @@ from mcpgw.evidence.canonical import hash_arguments
 from mcpgw.evidence.store import EvidenceInput, EvidenceStore
 from mcpgw.identity.auth import Authenticator, build_run_context
 from mcpgw.identity.models import IdentityRecord, RunContext
+from mcpgw.inspect.arguments import inspect_arguments
 from mcpgw.inspect.definition import inspect_definition, max_severity
-from mcpgw.inspect.models import Severity
+from mcpgw.inspect.models import Finding, Severity
+from mcpgw.inspect.results import DEFAULT_MAX_RESULT_CHARS, apply_result_inspection
 from mcpgw.pins.store import PinStore
 from mcpgw.policy.engine import (
     consume_limits,
+    evaluate_deep,
     evaluate_fast,
     evaluate_registration_quarantine,
+    resolve_result_labels,
     resolve_tags,
 )
 from mcpgw.policy.loader import load_policy
 from mcpgw.policy.models import Counters, Decision, Operation, Policy
-from mcpgw.registry.config import GatewayConfig, ServerConfig
+from mcpgw.provenance.fingerprint import fingerprint_text
+from mcpgw.provenance.flows import check_flow
+from mcpgw.provenance.models import DeepFacts, FingerprintSet
+from mcpgw.provenance.store import RunStore
+from mcpgw.registry.config import (
+    FailureModesConfig,
+    GatewayConfig,
+    InspectionConfig,
+    RunsConfig,
+    ServerConfig,
+)
 from mcpgw.registry.registry import UpstreamRegistry
 
 logger = logging.getLogger("mcpgw.gateway")
+
+_SINK_TAGS = frozenset({"egress", "write", "execute", "destructive"})
 
 
 def _error_result(text: str) -> types.CallToolResult:
@@ -55,6 +73,41 @@ def _format_denial(decision: Decision) -> str:
     if decision.rule_id:
         return f"[mcpgw] {decision.verdict}: {decision.reason} (rule {decision.rule_id})"
     return f"[mcpgw] {decision.verdict}: {decision.reason}"
+
+
+def _meta_get_run_id(meta_obj: Any) -> str | None:
+    if meta_obj is None:
+        return None
+    val: Any = None
+    if isinstance(meta_obj, Mapping):
+        val = meta_obj.get("mcpgw/run_id")
+    else:
+        with contextlib.suppress(Exception):
+            val = dict(meta_obj).get("mcpgw/run_id")
+        if val is None:
+            extra = getattr(meta_obj, "model_extra", None)
+            if isinstance(extra, Mapping):
+                val = extra.get("mcpgw/run_id")
+    return val.strip() if isinstance(val, str) and val.strip() else None
+
+
+def _extract_client_run_id(
+    ctx: ServerRequestContext[None],
+    params_meta: Any = None,
+) -> str | None:
+    meta_run_id = _meta_get_run_id(params_meta)
+    if meta_run_id is not None:
+        return meta_run_id
+    ctx_req = getattr(ctx, "request_context", None)
+    ctx_meta = getattr(ctx, "meta", None) or getattr(ctx_req, "meta", None)
+    meta_ctx_run_id = _meta_get_run_id(ctx_meta)
+    if meta_ctx_run_id is not None:
+        return meta_ctx_run_id
+    if ctx.request is not None and hasattr(ctx.request, "headers"):
+        hdr = ctx.request.headers.get("x-mcpgw-run-id")
+        if isinstance(hdr, str) and hdr.strip():
+            return hdr.strip()
+    return None
 
 
 class _BearerAuthMiddleware:
@@ -125,7 +178,7 @@ def _resolve_storage_path(raw_url: str, config_dir: Path | None) -> str:
 
 
 class GatewayServer:
-    """Aggregating MCP gateway server with identity, policy, and evidence."""
+    """Aggregating MCP gateway server with identity, policy, pins, provenance, and evidence."""
 
     def __init__(
         self,
@@ -134,6 +187,7 @@ class GatewayServer:
         policy: Policy | None = None,
         evidence: EvidenceStore | None = None,
         pins: PinStore | None = None,
+        runs: RunStore | None = None,
         config_dir: Path | None = None,
         cwd: Path | None = None,
     ) -> None:
@@ -157,6 +211,23 @@ class GatewayServer:
         self._owns_pins = pins is None
         self.pins = pins if pins is not None else PinStore(resolved_storage)
 
+        runs_cfg = config.runs or RunsConfig()
+        self._runs_cfg = runs_cfg
+        self._inspection_cfg = config.inspection or InspectionConfig()
+        self._failure_modes = config.failure_modes or FailureModesConfig()
+
+        self._owns_runs = runs is None
+        self.runs = (
+            runs
+            if runs is not None
+            else RunStore(
+                resolved_storage,
+                idle_window_s=runs_cfg.idle_window_s,
+                ttl_s=runs_cfg.ttl_s,
+                max_fingerprints_per_run=runs_cfg.max_fingerprints,
+            )
+        )
+
         upstreams = {
             server_cfg.alias: create_upstream(server_cfg, cwd=cwd) for server_cfg in config.servers
         }
@@ -167,7 +238,7 @@ class GatewayServer:
         )
         self.server: Server[None] = Server(
             "mcpgw",
-            version="0.3.0",
+            version="0.4.0",
             on_list_tools=self._on_list_tools,
             on_call_tool=self._on_call_tool,
             on_list_resources=self._on_list_resources,
@@ -198,21 +269,83 @@ class GatewayServer:
         if conn is not None:
             self._connections.add(conn)
 
-    def _resolve_context(self, ctx: ServerRequestContext[None]) -> RunContext:
-        identity: IdentityRecord
+    def _resolve_identity(self, ctx: ServerRequestContext[None]) -> IdentityRecord:
         if ctx.request is not None and hasattr(ctx.request, "scope"):
             scope_ident = ctx.request.scope.get("mcpgw_identity")
             if isinstance(scope_ident, IdentityRecord):
-                identity = scope_ident
-            elif self.requires_http_auth:
-                identity = IdentityRecord(id="anonymous", groups=frozenset(), auth_type="api_key")
-            else:
-                identity = self.authenticator.resolve_stdio_identity()
-        else:
-            identity = self.authenticator.resolve_stdio_identity()
+                return scope_ident
+            if self.requires_http_auth:
+                return IdentityRecord(id="anonymous", groups=frozenset(), auth_type="api_key")
+            return self.authenticator.resolve_stdio_identity()
+        return self.authenticator.resolve_stdio_identity()
 
+    async def _resolve_context(
+        self,
+        ctx: ServerRequestContext[None],
+        *,
+        params_meta: Any = None,
+        increment_call: bool = False,
+    ) -> tuple[RunContext, bool]:
+        """Resolve IdentityRecord and run binding (`medium` client-supplied or `weak` derived)."""
+        identity = self._resolve_identity(ctx)
         req_id = str(ctx.request_id) if ctx.request_id is not None else None
-        return build_run_context(identity, request_id=req_id)
+        client_run_id = _extract_client_run_id(ctx, params_meta)
+
+        if self.config.mode == "off":
+            binding: Literal["medium", "none"] = "medium" if client_run_id else "none"
+            return (
+                build_run_context(
+                    identity,
+                    request_id=req_id,
+                    run_id=client_run_id,
+                    binding=binding,
+                ),
+                False,
+            )
+
+        try:
+            run_id, resolved_binding = await self.runs.resolve_run(
+                identity.id,
+                client_run_id=client_run_id,
+                idle_window_s=self._runs_cfg.idle_window_s,
+                ttl_s=self._runs_cfg.ttl_s,
+                increment_call=increment_call,
+            )
+            return (
+                build_run_context(
+                    identity,
+                    request_id=req_id,
+                    run_id=run_id,
+                    binding=resolved_binding,
+                ),
+                False,
+            )
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("RunStore unavailable during run resolution: %s", exc)
+            fallback_id = client_run_id or f"degraded-{uuid.uuid4().hex[:12]}"
+            return (
+                build_run_context(
+                    identity,
+                    request_id=req_id,
+                    run_id=fallback_id,
+                    binding="weak",
+                ),
+                True,
+            )
+
+    def _effective_tags(self, alias: str, original_tool: str) -> frozenset[str]:
+        server_cfg = self._server_configs.get(alias)
+        server_tags = frozenset(server_cfg.tags) if server_cfg is not None else frozenset()
+        return server_tags | resolve_tags(self.policy, alias, original_tool)
+
+    def _should_fail_closed(self, trust_tier: str, tags: frozenset[str]) -> bool:
+        if tags & _SINK_TAGS:
+            return True
+        if trust_tier == "high":
+            return self._failure_modes.high == "closed"
+        if trust_tier == "medium":
+            return self._failure_modes.medium == "closed"
+        return self._failure_modes.low == "closed"
 
     async def _broadcast_tools_changed(self) -> None:
         for conn in list(self._connections):
@@ -300,7 +433,11 @@ class GatewayServer:
         if self.config.mode == "off":
             return types.ListToolsResult(tools=all_tools)
 
-        run_ctx = self._resolve_context(ctx)
+        run_ctx, _ = await self._resolve_context(
+            ctx,
+            params_meta=params.meta if params is not None else None,
+            increment_call=False,
+        )
         visible: list[types.Tool] = []
         for tool in all_tools:
             resolved = self.registry.resolve(tool.name)
@@ -313,7 +450,7 @@ class GatewayServer:
 
             server_cfg = self._server_configs.get(alias)
             trust_tier = server_cfg.trust_tier if server_cfg is not None else "medium"
-            tags = resolve_tags(self.policy, alias, original_tool)
+            tags = self._effective_tags(alias, original_tool)
             def_sev = cast(Severity | None, pin.last_finding_severity if pin else None)
             op = Operation(
                 method="tools/list",
@@ -340,6 +477,7 @@ class GatewayServer:
         server: str | None,
         tool: str | None,
         args_hash: str,
+        labels: list[str] | None,
         findings: list[str] | None,
         decision: str | None,
         reason: str | None,
@@ -360,6 +498,7 @@ class GatewayServer:
                 server=server,
                 tool=tool,
                 args_hash=args_hash,
+                labels=labels,
                 findings=findings,
                 decision=decision,
                 reason=reason,
@@ -378,7 +517,11 @@ class GatewayServer:
     ) -> types.CallToolResult:
         t0 = time.perf_counter()
         self._track_session(ctx)
-        run_ctx = self._resolve_context(ctx)
+        run_ctx, run_store_degraded = await self._resolve_context(
+            ctx,
+            params_meta=params.meta,
+            increment_call=True,
+        )
         arguments = dict(params.arguments or {})
         args_hash = hash_arguments(arguments)
         mode = self.config.mode
@@ -391,6 +534,7 @@ class GatewayServer:
                 server=None,
                 tool=params.name,
                 args_hash=args_hash,
+                labels=None,
                 findings=None,
                 decision="deny",
                 reason="deny.unknown_tool",
@@ -410,6 +554,7 @@ class GatewayServer:
                 server=alias,
                 tool=original_tool,
                 args_hash=args_hash,
+                labels=None,
                 findings=None,
                 decision="error",
                 reason="error.upstream_unavailable",
@@ -423,6 +568,13 @@ class GatewayServer:
 
         decision: Decision | None = None
         pin_would_deny = False
+        run_labels_set: frozenset[str] = frozenset()
+        findings_list: list[str] = []
+        server_cfg = self._server_configs.get(alias)
+        trust_tier = server_cfg.trust_tier if server_cfg is not None else "medium"
+        tags = self._effective_tags(alias, original_tool)
+        op: Operation | None = None
+
         if mode != "off":
             pin = self.pins.get_pin(alias, original_tool)
             if pin is not None and pin.status != "pinned":
@@ -432,6 +584,7 @@ class GatewayServer:
                         server=alias,
                         tool=original_tool,
                         args_hash=args_hash,
+                        labels=None,
                         findings=[f"pin_status:{pin.status}"],
                         decision="deny",
                         reason="deny.pin_mismatch",
@@ -442,11 +595,9 @@ class GatewayServer:
                         start_time=t0,
                     )
                     return _error_result("[mcpgw] deny: deny.pin_mismatch")
+                findings_list.append(f"pin_status:{pin.status}")
                 pin_would_deny = True
 
-            server_cfg = self._server_configs.get(alias)
-            trust_tier = server_cfg.trust_tier if server_cfg is not None else "medium"
-            tags = resolve_tags(self.policy, alias, original_tool)
             def_sev = cast(Severity | None, pin.last_finding_severity if pin else None)
             op = Operation(
                 method="tools/call",
@@ -473,13 +624,15 @@ class GatewayServer:
                 now=now,
             )
             if decision.verdict != "allow":
-                findings = ["ask_not_implemented"] if decision.ask_not_implemented else None
+                if decision.ask_not_implemented:
+                    findings_list.append("ask_not_implemented")
                 await self._record_call(
                     run_ctx=run_ctx,
                     server=alias,
                     tool=original_tool,
                     args_hash=args_hash,
-                    findings=findings,
+                    labels=None,
+                    findings=findings_list or None,
                     decision="deny",
                     reason=decision.reason,
                     rule_id=decision.rule_id,
@@ -490,14 +643,113 @@ class GatewayServer:
                 )
                 return _error_result(_format_denial(decision))
 
+            if run_store_degraded:
+                findings_list.append("run_store_unavailable")
+                if mode == "enforce" and self._should_fail_closed(trust_tier, tags):
+                    await self._record_call(
+                        run_ctx=run_ctx,
+                        server=alias,
+                        tool=original_tool,
+                        args_hash=args_hash,
+                        labels=None,
+                        findings=findings_list,
+                        decision="error",
+                        reason="error.failclosed",
+                        rule_id=None,
+                        policy_version=policy_ver,
+                        mode=mode,
+                        would_deny=False,
+                        start_time=t0,
+                    )
+                    return _error_result("[mcpgw] error: error.failclosed")
+
+            run_prov = None
+            if decision.needs_inspection or bool(tags & _SINK_TAGS):
+                arg_findings: list[Finding] = inspect_arguments(
+                    arguments,
+                    max_arg_chars=self._inspection_cfg.max_arg_chars,
+                )
+                for af in arg_findings:
+                    findings_list.append(f"{af.severity}:{af.rule_id}")
+
+                if run_ctx.run_id is not None and not run_store_degraded:
+                    try:
+                        run_prov = await self.runs.get_run_provenance(run_ctx.run_id)
+                    except (sqlite3.Error, OSError) as exc:
+                        logger.warning("RunStore read error for run_id=%s: %s", run_ctx.run_id, exc)
+                        run_store_degraded = True
+                        findings_list.append("run_store_unavailable")
+                        if mode == "enforce" and self._should_fail_closed(trust_tier, tags):
+                            await self._record_call(
+                                run_ctx=run_ctx,
+                                server=alias,
+                                tool=original_tool,
+                                args_hash=args_hash,
+                                labels=None,
+                                findings=findings_list,
+                                decision="error",
+                                reason="error.failclosed",
+                                rule_id=None,
+                                policy_version=policy_ver,
+                                mode=mode,
+                                would_deny=False,
+                                start_time=t0,
+                            )
+                            return _error_result("[mcpgw] error: error.failclosed")
+
+                if run_prov is not None:
+                    run_labels_set = run_prov.labels
+                    flow_res = check_flow(
+                        arguments,
+                        run_prov.fingerprints,
+                        shingle_threshold=self._runs_cfg.shingle_threshold,
+                    )
+                    if flow_res.flow_match:
+                        findings_list.append("flow_match")
+                        for src in flow_res.decoded_sources:
+                            findings_list.append(f"flow_decoded:{src}")
+                else:
+                    flow_res = check_flow(
+                        arguments,
+                        FingerprintSet(),
+                        shingle_threshold=self._runs_cfg.shingle_threshold,
+                    )
+
+                facts = DeepFacts(
+                    run_labels=run_labels_set,
+                    flow_match=flow_res.flow_match,
+                    flow_overlap=flow_res.shingle_overlap,
+                    argument_severity=max_severity(arg_findings),
+                    definition_severity=def_sev,
+                    binding=run_ctx.binding,
+                )
+                decision = evaluate_deep(self.policy, run_ctx, op, facts, mode=mode)
+                if decision.verdict != "allow":
+                    if decision.ask_not_implemented:
+                        findings_list.append("ask_not_implemented")
+                    await self._record_call(
+                        run_ctx=run_ctx,
+                        server=alias,
+                        tool=original_tool,
+                        args_hash=args_hash,
+                        labels=sorted(run_labels_set) or None,
+                        findings=findings_list or None,
+                        decision="deny",
+                        reason=decision.reason,
+                        rule_id=decision.rule_id,
+                        policy_version=policy_ver,
+                        mode=mode,
+                        would_deny=False,
+                        start_time=t0,
+                    )
+                    return _error_result(_format_denial(decision))
+
         meta_dict: dict[str, Any] | None = dict(params.meta) if params.meta is not None else None
-        findings = (
-            ["ask_not_implemented"]
-            if decision is not None and decision.ask_not_implemented
-            else None
-        )
+        if decision is not None and decision.ask_not_implemented:
+            findings_list.append("ask_not_implemented")
         rule_id = decision.rule_id if decision is not None else None
         would_deny = (decision.would_deny if decision is not None else False) or pin_would_deny
+
         try:
             result = await upstream.call_tool(
                 original_tool,
@@ -505,28 +757,14 @@ class GatewayServer:
                 meta=meta_dict,
                 timeout=upstream.timeout_s,
             )
-            await self._record_call(
-                run_ctx=run_ctx,
-                server=alias,
-                tool=original_tool,
-                args_hash=args_hash,
-                findings=findings,
-                decision="allow" if decision is not None else None,
-                reason=decision.reason if decision is not None else None,
-                rule_id=rule_id,
-                policy_version=policy_ver,
-                mode=mode,
-                would_deny=would_deny,
-                start_time=t0,
-            )
-            return result
         except UpstreamTimeout as exc:
             await self._record_call(
                 run_ctx=run_ctx,
                 server=alias,
                 tool=original_tool,
                 args_hash=args_hash,
-                findings=findings,
+                labels=sorted(run_labels_set) or None,
+                findings=findings_list or None,
                 decision="error",
                 reason="error.upstream_timeout",
                 rule_id=rule_id,
@@ -542,7 +780,8 @@ class GatewayServer:
                 server=alias,
                 tool=original_tool,
                 args_hash=args_hash,
-                findings=findings,
+                labels=sorted(run_labels_set) or None,
+                findings=findings_list or None,
                 decision="error",
                 reason="error.upstream_unavailable",
                 rule_id=rule_id,
@@ -558,7 +797,8 @@ class GatewayServer:
                 server=alias,
                 tool=original_tool,
                 args_hash=args_hash,
-                findings=findings,
+                labels=sorted(run_labels_set) or None,
+                findings=findings_list or None,
                 decision="error",
                 reason=exc.code,
                 rule_id=rule_id,
@@ -568,6 +808,67 @@ class GatewayServer:
                 start_time=t0,
             )
             return _error_result(f"[mcpgw] error: {exc.code} ({exc.message})")
+
+        if mode != "off" and op is not None:
+            effective_max_chars = (
+                self.policy.max_result_chars
+                if self.policy.max_result_chars is not None
+                else self._inspection_cfg.max_result_chars or DEFAULT_MAX_RESULT_CHARS
+            )
+            result, res_insp = apply_result_inspection(
+                result,
+                max_result_chars=effective_max_chars,
+                on_injection=self._inspection_cfg.on_injection,
+                on_secret=self._inspection_cfg.on_secret,
+                on_oversize=self._inspection_cfg.on_oversize,
+            )
+            for rf in res_insp.findings:
+                findings_list.append(f"{rf.severity}:{rf.rule_id}")
+            if res_insp.modified:
+                findings_list.append(f"result_action:{res_insp.action}")
+
+            added_labels = resolve_result_labels(
+                self.policy,
+                run_ctx,
+                op,
+                result_severity=res_insp.max_severity,
+            )
+            if added_labels and run_ctx.run_id is not None and not run_store_degraded:
+                try:
+                    fp = fingerprint_text(
+                        res_insp.extracted_text,
+                        max_fingerprints=self._runs_cfg.max_fingerprints,
+                    )
+                    await self.runs.record_labels(
+                        run_ctx.run_id,
+                        identity=run_ctx.identity,
+                        binding=run_ctx.binding,
+                        labels=added_labels,
+                        source_server=alias,
+                        source_tool=original_tool,
+                        fingerprints=fp,
+                    )
+                    run_labels_set = run_labels_set | added_labels
+                except (sqlite3.Error, OSError) as exc:
+                    logger.warning("RunStore write error for run_id=%s: %s", run_ctx.run_id, exc)
+                    findings_list.append("run_store_unavailable")
+
+        await self._record_call(
+            run_ctx=run_ctx,
+            server=alias,
+            tool=original_tool,
+            args_hash=args_hash,
+            labels=sorted(run_labels_set) or None,
+            findings=findings_list or None,
+            decision="allow" if decision is not None else None,
+            reason=decision.reason if decision is not None else None,
+            rule_id=rule_id,
+            policy_version=policy_ver,
+            mode=mode,
+            would_deny=would_deny,
+            start_time=t0,
+        )
+        return result
 
     async def _on_list_resources(
         self,
@@ -615,6 +916,8 @@ class GatewayServer:
                 self.evidence.close()
             if self._owns_pins:
                 self.pins.close()
+            if self._owns_runs:
+                self.runs.close()
 
     def build_http_app(self, *, host: str = "127.0.0.1") -> Any:
         """Build the Starlette Streamable HTTP app with Bearer auth middleware."""

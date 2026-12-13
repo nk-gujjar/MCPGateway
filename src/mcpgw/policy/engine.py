@@ -1,4 +1,4 @@
-"""Pure fast-path policy evaluation engine."""
+"""Pure fast-path and deep-path policy evaluation engines."""
 
 from __future__ import annotations
 
@@ -8,14 +8,25 @@ from typing import Literal
 from mcpgw.identity.models import RunContext
 from mcpgw.inspect.models import Severity, severity_gte
 from mcpgw.policy.models import (
+    BindingLevel,
     Counters,
     Decision,
     Operation,
     Policy,
     PolicyMatch,
+    PolicyRule,
     PolicyWhen,
 )
 from mcpgw.policy.ratelimit import bucket_take
+from mcpgw.provenance.models import DeepFacts
+
+_SINK_TAGS = frozenset({"egress", "write", "execute", "destructive"})
+_BINDING_ORDER: dict[str, int] = {"none": 0, "weak": 1, "medium": 2, "strong": 3}
+
+
+def binding_gte(actual: BindingLevel, required: BindingLevel) -> bool:
+    """Return True iff ``actual`` binding strength is at least ``required``."""
+    return _BINDING_ORDER.get(actual, 0) >= _BINDING_ORDER.get(required, 0)
 
 
 def resolve_tags(policy: Policy, server: str, tool: str) -> frozenset[str]:
@@ -41,13 +52,80 @@ def matches_rule(match: PolicyMatch, ctx: RunContext, op: Operation) -> bool:
     return not (match.trust_tier is not None and op.trust_tier != match.trust_tier)
 
 
-def matches_when(when: PolicyWhen | None, op: Operation) -> bool:
-    """Return True iff ``when`` conditions hold for ``op``."""
+def matches_when(
+    when: PolicyWhen | None,
+    op: Operation,
+    *,
+    ctx: RunContext | None = None,
+    facts: DeepFacts | None = None,
+) -> bool:
+    """Return True iff ``when`` conditions hold for ``op`` (and optional ``facts``)."""
     if when is None:
         return True
     if when.definition_severity_gte is not None:
-        return severity_gte(op.definition_severity, when.definition_severity_gte)
+        def_sev = (
+            facts.definition_severity
+            if facts is not None and facts.definition_severity is not None
+            else op.definition_severity
+        )
+        if not severity_gte(def_sev, when.definition_severity_gte):
+            return False
+    if when.min_binding is not None:
+        effective_binding: BindingLevel = (
+            facts.binding
+            if facts is not None and facts.binding != "none"
+            else (ctx.binding if ctx is not None else "none")
+        )
+        if not binding_gte(effective_binding, when.min_binding):
+            return False
+    if when.argument_severity_gte is not None:
+        arg_sev = facts.argument_severity if facts is not None else None
+        if not severity_gte(arg_sev, when.argument_severity_gte):
+            return False
+    if when.labels_all:
+        present = facts.run_labels if facts is not None else frozenset()
+        if not all(lbl in present for lbl in when.labels_all):
+            return False
+    if when.labels_any:
+        present = facts.run_labels if facts is not None else frozenset()
+        if not any(lbl in present for lbl in when.labels_any):
+            return False
+    if when.flow_match is not None:
+        actual_flow = facts.flow_match if facts is not None else False
+        if actual_flow != when.flow_match:
+            return False
     return True
+
+
+def resolve_result_labels(
+    policy: Policy,
+    ctx: RunContext,
+    op: Operation,
+    *,
+    result_severity: Severity | None = None,
+) -> frozenset[str]:
+    """Compute provenance labels added by a tool result using pure ``policy.labels`` rules."""
+    added: set[str] = set()
+    for lbl_rule in policy.labels:
+        if not matches_rule(lbl_rule.match, ctx, op):
+            continue
+        if (
+            lbl_rule.when is not None
+            and lbl_rule.when.result_severity_gte is not None
+            and not severity_gte(result_severity, lbl_rule.when.result_severity_gte)
+        ):
+            continue
+        if (
+            lbl_rule.when is not None
+            and lbl_rule.when.min_binding is not None
+            and not binding_gte(ctx.binding, lbl_rule.when.min_binding)
+        ):
+            continue
+        for label_tmpl in lbl_rule.add:
+            expanded = label_tmpl.replace("{server}", op.server).strip()
+            if expanded:
+                added.add(expanded)
+    return frozenset(added)
 
 
 def _limit_bucket_key(identity: str, limit_id: str) -> str:
@@ -89,11 +167,74 @@ def evaluate_registration_quarantine(
             continue
         if (
             matches_rule(rule.match, dummy_ctx, op)
-            and matches_when(rule.when, op)
+            and matches_when(rule.when, op, ctx=dummy_ctx)
             and rule.decision in ("quarantine", "deny")
         ):
             return True, rule.id
     return False, None
+
+
+def _reason_for_matched_rule(rule: PolicyRule) -> str:
+    if rule.decision == "allow":
+        return "allow.rule"
+    if rule.decision == "quarantine":
+        return "deny.quarantined"
+    if rule.decision == "ask":
+        if rule.when is not None and rule.when.flow_match is True:
+            return "ask.flow"
+        return "ask.rule"
+    if rule.when is not None:
+        if "private" in rule.when.labels_all and "untrusted" in rule.when.labels_all:
+            return "deny.trifecta"
+        if rule.when.flow_match is True:
+            return "deny.direct_flow"
+    return "deny.rule"
+
+
+def _finalize_decision(
+    *,
+    raw_verdict: Literal["allow", "deny", "ask", "quarantine"],
+    raw_reason: str,
+    matched_rule_id: str | None,
+    should_quarantine: bool,
+    needs_inspection: bool,
+    mode: Literal["off", "audit", "enforce"],
+) -> Decision:
+    if raw_verdict == "allow":
+        return Decision(
+            verdict="allow",
+            reason=raw_reason,
+            rule_id=matched_rule_id,
+            needs_inspection=needs_inspection,
+        )
+
+    if mode == "audit":
+        return Decision(
+            verdict="allow",
+            reason="allow.audit",
+            rule_id=matched_rule_id,
+            needs_inspection=needs_inspection,
+            would_deny=True,
+            ask_not_implemented=(raw_verdict == "ask"),
+            should_quarantine=should_quarantine,
+        )
+
+    if raw_verdict == "ask":
+        return Decision(
+            verdict="deny",
+            reason=raw_reason,
+            rule_id=matched_rule_id,
+            needs_inspection=needs_inspection,
+            ask_not_implemented=True,
+        )
+
+    return Decision(
+        verdict="deny",
+        reason=raw_reason,
+        rule_id=matched_rule_id,
+        needs_inspection=needs_inspection,
+        should_quarantine=should_quarantine,
+    )
 
 
 def evaluate_fast(
@@ -139,50 +280,80 @@ def evaluate_fast(
     raw_reason = "allow.rule" if raw_verdict == "allow" else "deny.default"
     matched_rule_id: str | None = None
     should_quarantine = False
+    saw_deep_rule = False
 
     for rule in policy.rules:
-        if matches_rule(rule.match, ctx, op) and matches_when(rule.when, op):
+        if not matches_rule(rule.match, ctx, op):
+            continue
+        if rule.when is not None and rule.when.requires_deep_path:
+            # Deep rules (labels / flow_match / arg severity) wait for evaluate_deep.
+            saw_deep_rule = True
+            continue
+        if matches_when(rule.when, op, ctx=ctx):
             matched_rule_id = rule.id
             raw_verdict = rule.decision
-            if raw_verdict == "allow":
-                raw_reason = "allow.rule"
-            elif raw_verdict == "ask":
-                raw_reason = "ask.rule"
-            elif raw_verdict == "quarantine":
-                raw_reason = "deny.quarantined"
+            raw_reason = _reason_for_matched_rule(rule)
+            if rule.decision == "quarantine" or (
+                rule.decision == "deny"
+                and rule.when is not None
+                and rule.when.definition_severity_gte is not None
+            ):
                 should_quarantine = True
-            else:
-                raw_reason = "deny.rule"
-                if rule.when is not None and rule.when.definition_severity_gte is not None:
-                    should_quarantine = True
             break
 
-    if raw_verdict == "allow":
-        return Decision(verdict="allow", reason=raw_reason, rule_id=matched_rule_id)
-
-    if mode == "audit":
-        return Decision(
-            verdict="allow",
-            reason="allow.audit",
-            rule_id=matched_rule_id,
-            would_deny=True,
-            ask_not_implemented=(raw_verdict == "ask"),
-            should_quarantine=should_quarantine,
-        )
-
-    if raw_verdict == "ask":
-        return Decision(
-            verdict="deny",
-            reason="ask.rule",
-            rule_id=matched_rule_id,
-            ask_not_implemented=True,
-        )
-
-    return Decision(
-        verdict="deny",
-        reason=raw_reason,
-        rule_id=matched_rule_id,
+    is_sink = bool(op.tags & _SINK_TAGS)
+    needs_inspection = (
+        raw_verdict == "allow"
+        and op.method == "tools/call"
+        and (saw_deep_rule or is_sink or op.definition_severity is not None)
+    )
+    return _finalize_decision(
+        raw_verdict=raw_verdict,
+        raw_reason=raw_reason,
+        matched_rule_id=matched_rule_id,
         should_quarantine=should_quarantine,
+        needs_inspection=needs_inspection,
+        mode=mode,
+    )
+
+
+def evaluate_deep(
+    policy: Policy,
+    ctx: RunContext,
+    op: Operation,
+    facts: DeepFacts,
+    *,
+    mode: Literal["off", "audit", "enforce"] = "enforce",
+) -> Decision:
+    """Evaluate ordered rules against provenance labels, flow checks, and arg findings."""
+    if mode == "off":
+        return Decision(verdict="allow", reason="allow.off", rule_id=None)
+
+    raw_verdict: Literal["allow", "deny", "ask", "quarantine"] = policy.default_decision
+    raw_reason = "allow.rule" if raw_verdict == "allow" else "deny.default"
+    matched_rule_id: str | None = None
+    should_quarantine = False
+
+    for rule in policy.rules:
+        if matches_rule(rule.match, ctx, op) and matches_when(rule.when, op, ctx=ctx, facts=facts):
+            matched_rule_id = rule.id
+            raw_verdict = rule.decision
+            raw_reason = _reason_for_matched_rule(rule)
+            if rule.decision == "quarantine" or (
+                rule.decision == "deny"
+                and rule.when is not None
+                and rule.when.definition_severity_gte is not None
+            ):
+                should_quarantine = True
+            break
+
+    return _finalize_decision(
+        raw_verdict=raw_verdict,
+        raw_reason=raw_reason,
+        matched_rule_id=matched_rule_id,
+        should_quarantine=should_quarantine,
+        needs_inspection=False,
+        mode=mode,
     )
 
 

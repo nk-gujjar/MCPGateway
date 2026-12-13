@@ -8,7 +8,7 @@ import re
 import secrets
 import uuid
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 from mcpgw.identity.models import IdentityRecord, RunContext
 
@@ -142,8 +142,10 @@ def build_run_context(
     groups: frozenset[str] | None = None,
     request_id: str | None = None,
     trace_id: str | None = None,
+    run_id: str | None = None,
+    binding: Literal["strong", "medium", "weak", "none"] = "none",
 ) -> RunContext:
-    """Construct a RunContext (run_id=None, binding='none' until Phase 4)."""
+    """Construct a RunContext with optional run_id and binding strength."""
     if isinstance(identity, IdentityRecord):
         ident_id = identity.id
         ident_groups = identity.groups if groups is None else groups
@@ -156,6 +158,6 @@ def build_run_context(
         trace_id=trace_id or uuid.uuid4().hex,
         identity=ident_id,
         groups=ident_groups,
-        run_id=None,
-        binding="none",
+        run_id=run_id,
+        binding=binding,
     )

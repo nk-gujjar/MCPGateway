@@ -2,6 +2,13 @@
 
 All notable changes to `mcpgw` are documented in this file.
 
+## [0.4.0] - Phase 4 (Run context, provenance, and argument/result inspectors)
+- Implemented `mcpgw.provenance` (`mypy` strict): pure text normalization (NFKC, zero-width strip, lowercase, whitespace collapse), bounded percent/base64 decoding, hashed 12-char shingles + high-entropy tokens, `check_flow`, and SQLite WAL `RunStore` (`runs`, cascading `run_labels`, TTL expiration, and 50,000-fingerprint/run cap).
+- Added client-supplied `medium` binding (`X-MCPGW-Run-Id` HTTP header or `_meta["mcpgw/run_id"]`) and identity + `idle_window_s` derived `weak` binding, plus `RunsConfig`, `InspectionConfig`, and `FailureModesConfig` in `GatewayConfig`.
+- Implemented pure `mcpgw.inspect.arguments` and `mcpgw.inspect.results` supporting `pass`, `redact`, `truncate`, and `quarantine_result` actions.
+- Extended `mcpgw.policy` (`mypy` strict) with `resolve_result_labels` (`{server}` expansion, trust tier, and `result_severity_gte`), `evaluate_deep`, `DeepFacts`, and `when` clauses (`labels_all`, `labels_any`, `flow_match`, `argument_severity_gte`, `result_severity_gte`, `min_binding`), emitting `deny.trifecta`, `deny.direct_flow`, and `ask.flow`.
+- Integrated deep-path checks, result inspection, fail-closed `RunStore` degradation, and evidence logging (`run_id`, `binding`, `labels`, `findings`) into `GatewayServer` (`0.4.0`), added `docs/KNOWN_BYPASSES.md`, scenarios `S1`–`S7`, benign workflow traces, and `bench/phase4.py` (`bench/results/phase-4.json`).
+
 ## [0.3.0] - Phase 3 (Tool pinning, quarantine, and definition inspector)
 - Implemented `mcpgw.inspect` pure definition inspector (`inspect_definition`, `Finding`, `Severity`, detecting hidden tags, invisible/bidi unicode, HTML/Markdown comments, prompt injection, sensitive files, cross-tool exfiltration, base64 blobs, excessive length, and schema-embedded instructions).
 - Implemented `mcpgw.pins` (`canonicalize_definition`, `hash_definition`, `diff_definitions`, and SQLite WAL `PinStore` supporting `tofu`/`hold`, quarantine on drift, `approve`/`reject`, and restart persistence).

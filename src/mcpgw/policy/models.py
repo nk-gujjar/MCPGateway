@@ -8,6 +8,8 @@ from typing import Literal
 
 from mcpgw.inspect.models import Severity
 
+BindingLevel = Literal["strong", "medium", "weak", "none"]
+
 
 @dataclass(frozen=True)
 class Operation:
@@ -64,7 +66,7 @@ class Counters:
 
 @dataclass(frozen=True)
 class PolicyMatch:
-    """Match criteria for a policy or rate-limit rule."""
+    """Match criteria for a policy, label, or rate-limit rule."""
 
     group: str | None = None
     server: str | None = None
@@ -79,6 +81,22 @@ class PolicyWhen:
     """Condition evaluated against inspection and provenance facts."""
 
     definition_severity_gte: Severity | None = None
+    argument_severity_gte: Severity | None = None
+    result_severity_gte: Severity | None = None
+    labels_all: tuple[str, ...] = ()
+    labels_any: tuple[str, ...] = ()
+    flow_match: bool | None = None
+    min_binding: BindingLevel | None = None
+
+    @property
+    def requires_deep_path(self) -> bool:
+        """Return True if evaluating this clause requires run provenance or body inspection."""
+        return bool(
+            self.labels_all
+            or self.labels_any
+            or self.flow_match is not None
+            or self.argument_severity_gte is not None
+        )
 
 
 @dataclass(frozen=True)
@@ -88,6 +106,15 @@ class PolicyRule:
     id: str
     match: PolicyMatch
     decision: Literal["allow", "deny", "ask", "quarantine"]
+    when: PolicyWhen | None = None
+
+
+@dataclass(frozen=True)
+class LabelRule:
+    """Result-labeling rule evaluated after an upstream tool call returns."""
+
+    match: PolicyMatch
+    add: tuple[str, ...] = ()
     when: PolicyWhen | None = None
 
 
@@ -118,5 +145,7 @@ class Policy:
     policy_version: str
     default_decision: Literal["allow", "deny"] = "deny"
     tags: tuple[tuple[str, frozenset[str]], ...] = ()
+    labels: tuple[LabelRule, ...] = ()
     rules: tuple[PolicyRule, ...] = ()
     limits: tuple[LimitRule, ...] = ()
+    max_result_chars: int | None = None
