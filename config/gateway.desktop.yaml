@@ -8,6 +8,14 @@ identities:
     groups: [engineers]
     auth:
       type: stdio_config
+observability:
+  otel_enabled: true
+  service_name: mcpgw
+  langfuse_enabled: true
+  langfuse_base_url_env: LANGFUSE_BASE_URL
+  langfuse_public_key_env: LANGFUSE_PUBLIC_KEY
+  langfuse_secret_key_env: LANGFUSE_SECRET_KEY
+  batch_size: 10
 servers:
   - alias: fs
     transport: stdio

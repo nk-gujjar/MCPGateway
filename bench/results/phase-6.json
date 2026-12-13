@@ -1,0 +1,17 @@
+{
+  "phase": 6,
+  "generated_at": "2026-12-13T19:11:49.233322+00:00",
+  "mcpgw_version": "0.0.1",
+  "evidence_and_obs": {
+    "iterations": 1000,
+    "checkpoint_every_n": 100,
+    "checkpoints": 10,
+    "baseline_p50_ms": 0.07,
+    "baseline_p95_ms": 0.1972,
+    "obs_and_checkpoint_p50_ms": 0.146,
+    "obs_and_checkpoint_p95_ms": 0.2673,
+    "delta_p50_ms": 0.076,
+    "ed25519_checkpoint_p95_ms": 0.1997,
+    "verify_chain_ms": 11.1924
+  }
+}

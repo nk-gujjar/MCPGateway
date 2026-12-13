@@ -1,15 +1,17 @@
-"""Append-only SQLite WAL hash-chained evidence log and chain verifier."""
+"""Append-only SQLite WAL hash-chained evidence log, checkpoints, export, and verifier."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from mcpgw.evidence.canonical import (
     EVIDENCE_SCHEMA_VERSION,
@@ -17,6 +19,7 @@ from mcpgw.evidence.canonical import (
     canonical_json,
     compute_record_hash,
 )
+from mcpgw.evidence.keys import SigningKey, verify_checkpoint_signature
 
 _CREATE_EVIDENCE_SQL = """
 CREATE TABLE IF NOT EXISTS evidence (
@@ -44,6 +47,30 @@ CREATE TABLE IF NOT EXISTS evidence (
   latency_ms REAL
 );
 """
+
+_CREATE_CHECKPOINTS_SQL = """
+CREATE TABLE IF NOT EXISTS checkpoints (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  seq_from INTEGER NOT NULL,
+  seq_to INTEGER NOT NULL,
+  last_hash TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  key_id TEXT NOT NULL,
+  signature BLOB NOT NULL
+);
+"""
+
+IssueKind = Literal[
+    "gap",
+    "link_mismatch",
+    "hash_mismatch",
+    "unsupported_schema",
+    "checkpoint_missing",
+    "checkpoint_gap",
+    "checkpoint_key_unknown",
+    "checkpoint_signature_invalid",
+    "checkpoint_hash_mismatch",
+]
 
 
 def parse_sqlite_path(url_or_path: str | Path) -> Path:
@@ -134,24 +161,59 @@ class EvidenceRow:
             "latency_ms": self.latency_ms,
         }
 
+    def to_export_dict(self) -> dict[str, Any]:
+        """Return full deterministic export mapping for JSONL serialization."""
+        out = self.payload_without_hashes()
+        out["prev_hash"] = self.prev_hash
+        out["record_hash"] = self.record_hash
+        return out
+
+
+@dataclass(frozen=True)
+class CheckpointRow:
+    """Signed checkpoint covering ``seq_from..seq_to`` in the evidence log."""
+
+    id: int
+    seq_from: int
+    seq_to: int
+    last_hash: str
+    ts: str
+    key_id: str
+    signature: bytes
+
+    def to_export_dict(self) -> dict[str, Any]:
+        """Return deterministic export dict with hex-encoded Ed25519 signature."""
+        return {
+            "type": "checkpoint",
+            "id": self.id,
+            "seq_from": self.seq_from,
+            "seq_to": self.seq_to,
+            "last_hash": self.last_hash,
+            "ts": self.ts,
+            "key_id": self.key_id,
+            "signature_hex": self.signature.hex(),
+        }
+
 
 @dataclass(frozen=True)
 class VerificationIssue:
-    """Single chain integrity anomaly detected during verification."""
+    """Single chain or checkpoint integrity anomaly detected during verification."""
 
     seq: int
-    kind: Literal["gap", "link_mismatch", "hash_mismatch"]
+    kind: IssueKind
     detail: str
 
 
 @dataclass(frozen=True)
 class VerificationResult:
-    """Outcome of verifying the hash chain in an evidence database."""
+    """Outcome of verifying the hash chain and checkpoints in an evidence database."""
 
     ok: bool
     checked_count: int
     first_bad_seq: int | None
     issues: tuple[VerificationIssue, ...]
+    checkpoint_count: int = 0
+    last_verified_checkpoint: CheckpointRow | None = None
 
 
 def _row_from_tuple(row: tuple[Any, ...]) -> EvidenceRow:
@@ -181,8 +243,20 @@ def _row_from_tuple(row: tuple[Any, ...]) -> EvidenceRow:
     )
 
 
+def _checkpoint_from_tuple(row: tuple[Any, ...]) -> CheckpointRow:
+    return CheckpointRow(
+        id=int(row[0]),
+        seq_from=int(row[1]),
+        seq_to=int(row[2]),
+        last_hash=str(row[3]),
+        ts=str(row[4]),
+        key_id=str(row[5]),
+        signature=bytes(row[6]),
+    )
+
+
 class EvidenceStore:
-    """SQLite WAL-backed append-only evidence store with hash chaining."""
+    """SQLite WAL-backed append-only evidence store with hash chaining and Ed25519 checkpoints."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = parse_sqlite_path(db_path)
@@ -191,8 +265,25 @@ class EvidenceStore:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=FULL;")
         self._conn.execute(_CREATE_EVIDENCE_SQL)
+        self._conn.execute(_CREATE_CHECKPOINTS_SQL)
+        self._migrate_schema()
         self._conn.commit()
         self._write_lock = asyncio.Lock()
+
+    def _migrate_schema(self) -> None:
+        """Idempotently migrate legacy evidence tables to the current schema_version."""
+        cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(evidence)").fetchall()}
+        if "schema_version" not in cols:
+            self._conn.execute(
+                "ALTER TABLE evidence ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1"
+            )
+        user_ver = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if user_ver < EVIDENCE_SCHEMA_VERSION:
+            self._conn.execute(f"PRAGMA user_version = {int(EVIDENCE_SCHEMA_VERSION)}")
+
+    def schema_version(self) -> int:
+        """Return SQLite PRAGMA user_version for this evidence database."""
+        return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -322,6 +413,91 @@ class EvidenceStore:
         async with self._write_lock:
             return self.append_sync(entry)
 
+    def create_checkpoint_sync(
+        self,
+        signer: SigningKey,
+        *,
+        ts: str | None = None,
+    ) -> CheckpointRow | None:
+        """Sign and append a checkpoint covering un-checkpointed records (None if up to date)."""
+        ts_val = ts or datetime.now(tz=UTC).isoformat()
+        cur = self._conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        try:
+            last_cp = cur.execute(
+                "SELECT seq_to FROM checkpoints ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            next_from = int(last_cp[0]) + 1 if last_cp is not None else 1
+
+            last_ev = cur.execute(
+                "SELECT seq, record_hash FROM evidence ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            if last_ev is None or int(last_ev[0]) < next_from:
+                self._conn.commit()
+                return None
+
+            seq_to = int(last_ev[0])
+            last_hash = str(last_ev[1])
+            signature = signer.sign_checkpoint(
+                seq_from=next_from,
+                seq_to=seq_to,
+                last_hash=last_hash,
+                ts=ts_val,
+            )
+            cur.execute(
+                """
+                INSERT INTO checkpoints (
+                  seq_from, seq_to, last_hash, ts, key_id, signature
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (next_from, seq_to, last_hash, ts_val, signer.key_id, signature),
+            )
+            cp_id = int(cur.lastrowid or 0)
+            self._conn.commit()
+            return CheckpointRow(
+                id=cp_id,
+                seq_from=next_from,
+                seq_to=seq_to,
+                last_hash=last_hash,
+                ts=ts_val,
+                key_id=signer.key_id,
+                signature=signature,
+            )
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    async def create_checkpoint(
+        self,
+        signer: SigningKey,
+        *,
+        ts: str | None = None,
+    ) -> CheckpointRow | None:
+        """Async wrapper around :meth:`create_checkpoint_sync`."""
+        async with self._write_lock:
+            return self.create_checkpoint_sync(signer, ts=ts)
+
+    def pending_checkpoint_count_sync(self) -> int:
+        """Return count of evidence records appended since the latest checkpoint."""
+        last_ev = self._conn.execute(
+            "SELECT seq FROM evidence ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        if last_ev is None:
+            return 0
+        last_cp = self._conn.execute(
+            "SELECT seq_to FROM checkpoints ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        cp_to = int(last_cp[0]) if last_cp is not None else 0
+        return max(0, int(last_ev[0]) - cp_to)
+
+    def list_checkpoints(self) -> list[CheckpointRow]:
+        """Return all stored checkpoints in ascending ID order."""
+        rows = self._conn.execute(
+            "SELECT id, seq_from, seq_to, last_hash, ts, key_id, signature "
+            "FROM checkpoints ORDER BY id ASC"
+        ).fetchall()
+        return [_checkpoint_from_tuple(r) for r in rows]
+
     def tail(self, limit: int = 20, *, after_seq: int = 0) -> list[EvidenceRow]:
         """Return recent evidence records ordered by ascending ``seq``."""
         if after_seq > 0:
@@ -356,8 +532,41 @@ class EvidenceStore:
         ).fetchall()
         return [_row_from_tuple(r) for r in reversed(rows)]
 
-    def verify_chain(self) -> VerificationResult:
-        """Walk every row in ``seq`` order and detect gaps, link errors, and hash edits."""
+    def iter_export_lines(
+        self,
+        *,
+        after_seq: int = 0,
+        include_checkpoints: bool = False,
+    ) -> Iterator[str]:
+        """Yield canonical JSONL lines for evidence records (and optional checkpoints)."""
+        cur = self._conn.execute(
+            """
+            SELECT seq, schema_version, prev_hash, record_hash, ts,
+                   request_id, run_id, binding, identity, kind,
+                   server, tool, args_hash, labels, findings,
+                   decision, reason, rule_id, policy_version, mode,
+                   would_deny, latency_ms
+            FROM evidence
+            WHERE seq > ?
+            ORDER BY seq ASC
+            """,
+            (after_seq,),
+        )
+        for raw in cur:
+            row = _row_from_tuple(raw)
+            yield canonical_json(row.to_export_dict())
+
+        if include_checkpoints:
+            for cp in self.list_checkpoints():
+                yield canonical_json(cp.to_export_dict())
+
+    def verify_chain(
+        self,
+        *,
+        public_keys: Mapping[str, Ed25519PublicKey] | None = None,
+        require_checkpoints: bool = False,
+    ) -> VerificationResult:
+        """Verify hash chain integrity and (when provided) signed Ed25519 checkpoints."""
         rows = self._conn.execute(
             """
             SELECT seq, schema_version, prev_hash, record_hash, ts,
@@ -373,9 +582,18 @@ class EvidenceStore:
         issues: list[VerificationIssue] = []
         expected_seq = 1
         expected_prev_hash = GENESIS_HASH
+        seq_to_hash: dict[int, str] = {}
 
         for raw in rows:
             row = _row_from_tuple(raw)
+            if row.schema_version < 1 or row.schema_version > EVIDENCE_SCHEMA_VERSION:
+                issues.append(
+                    VerificationIssue(
+                        seq=row.seq,
+                        kind="unsupported_schema",
+                        detail=f"Unsupported schema_version {row.schema_version} at seq {row.seq}",
+                    )
+                )
             if row.seq != expected_seq:
                 issues.append(
                     VerificationIssue(
@@ -407,14 +625,89 @@ class EvidenceStore:
                         ),
                     )
                 )
+            seq_to_hash[row.seq] = row.record_hash
             expected_seq = row.seq + 1
             expected_prev_hash = row.record_hash
+
+        checkpoints = self.list_checkpoints()
+        last_verified: CheckpointRow | None = None
+
+        if (public_keys is not None or require_checkpoints) and rows and not checkpoints:
+            issues.append(
+                VerificationIssue(
+                    seq=int(_row_from_tuple(rows[-1]).seq),
+                    kind="checkpoint_missing",
+                    detail="No signed checkpoints found to verify against --pubkey.",
+                )
+            )
+
+        expected_cp_from = 1
+        for cp in checkpoints:
+            cp_ok = True
+            if cp.seq_from != expected_cp_from or cp.seq_to < cp.seq_from:
+                issues.append(
+                    VerificationIssue(
+                        seq=cp.seq_from,
+                        kind="checkpoint_gap",
+                        detail=(
+                            f"Checkpoint id={cp.id} expected seq_from={expected_cp_from}, "
+                            f"got {cp.seq_from}..{cp.seq_to}"
+                        ),
+                    )
+                )
+                cp_ok = False
+            expected_cp_from = cp.seq_to + 1
+
+            actual_hash = seq_to_hash.get(cp.seq_to)
+            if actual_hash != cp.last_hash:
+                issues.append(
+                    VerificationIssue(
+                        seq=cp.seq_to,
+                        kind="checkpoint_hash_mismatch",
+                        detail=(f"Checkpoint id={cp.id} last_hash mismatch at seq={cp.seq_to}"),
+                    )
+                )
+                cp_ok = False
+
+            if public_keys is not None:
+                pub = public_keys.get(cp.key_id)
+                if pub is None:
+                    issues.append(
+                        VerificationIssue(
+                            seq=cp.seq_to,
+                            kind="checkpoint_key_unknown",
+                            detail=f"Unknown signing key_id '{cp.key_id}' on checkpoint id={cp.id}",
+                        )
+                    )
+                    cp_ok = False
+                elif not verify_checkpoint_signature(
+                    pub,
+                    seq_from=cp.seq_from,
+                    seq_to=cp.seq_to,
+                    last_hash=cp.last_hash,
+                    ts=cp.ts,
+                    key_id=cp.key_id,
+                    signature=cp.signature,
+                ):
+                    issues.append(
+                        VerificationIssue(
+                            seq=cp.seq_to,
+                            kind="checkpoint_signature_invalid",
+                            detail=f"Invalid Ed25519 signature on checkpoint id={cp.id}",
+                        )
+                    )
+                    cp_ok = False
+
+            if cp_ok:
+                last_verified = cp
 
         return VerificationResult(
             ok=len(issues) == 0,
             checked_count=len(rows),
             first_bad_seq=issues[0].seq if issues else None,
             issues=tuple(issues),
+            checkpoint_count=len(checkpoints),
+            last_verified_checkpoint=last_verified,
         )
 
 

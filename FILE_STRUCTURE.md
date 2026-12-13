@@ -2,7 +2,7 @@
 
 > **Maintenance Rule:** Keep this file up to date whenever files or directories are added, removed, moved, renamed, or meaningfully changed in purpose (enforced via `AGENTS.md`).
 
-Last updated for **Phase 5** (`0.5.0` human approvals, budgets & loop detection, circuit breakers, idempotent retries, and failure modes).
+Last updated for **Phase 6** (`0.6.0` Ed25519 signed evidence checkpoints, verification/export, schema migration, and OpenTelemetry / Langfuse observability).
 
 ---
 
@@ -20,7 +20,8 @@ MCPGateway/
 │       ├── phase-2.json            # Fast-path, evidence & Phase 2 gateway overhead
 │       ├── phase-3.json            # Definition inspector corpus accuracy & hashing latency
 │       ├── phase-4.json            # Deep-path 10 KB latency & 24 benign workflow traces
-│       └── phase-5.json            # Budget/loop evaluation & approval store roundtrip overhead
+│       ├── phase-5.json            # Budget/loop evaluation & approval store roundtrip overhead
+│       └── phase-6.json            # Ed25519 checkpoint signing, OTel telemetry & verify latency
 ├── config/                         # Gateway & policy YAML configs
 │   ├── gateway.desktop.yaml        # Claude Desktop (macOS) gateway config
 │   ├── gateway.yaml                # Sample gateway configuration
@@ -33,10 +34,10 @@ MCPGateway/
 │       ├── cli/                    # `mcpgw` CLI (`serve`, `validate-config`, `keys`, `policy`, `evidence`, `pins`, `approvals`)
 │       ├── creds/                  # Credential broker & envelope encryption (Phase 8)
 │       ├── edge/                   # `Upstream`, `StdioUpstream`, `HttpUpstream`, `CircuitBreaker`, `GatewayServer`
-│       ├── evidence/               # Canonical JSON, SHA-256 chain & SQLite WAL `EvidenceStore`
+│       ├── evidence/               # Canonical JSON, SHA-256 chain, Ed25519 checkpoints & `EvidenceStore`
 │       ├── identity/               # `RunContext`, API keys & Bearer/stdio `Authenticator`
 │       ├── inspect/                # Pure definition, argument, and result inspectors
-│       ├── obs/                    # OpenTelemetry & Langfuse observability (Phase 6)
+│       ├── obs/                    # OpenTelemetry traces/metrics, Langfuse exporter & secret scrubbing
 │       ├── pins/                   # Tool definition canonicalization, diff & SQLite `PinStore`
 │       ├── policy/                 # Pure fast/deep engines, rate limiter & YAML loader (`mypy` strict)
 │       ├── provenance/             # Run-scoped labels, shingles, flow checks & `RunStore` (`mypy` strict)
@@ -71,16 +72,16 @@ MCPGateway/
 
 | File | Purpose | Notes |
 |---|---|---|
-| `.gitignore` | Excludes `.venv/`, caches, coverage artifacts, `testfleet/scratch-repo/`, `*.db*`, `*.log`, and `.DS_Store`. | Keeps generated artifacts out of git. |
+| `.gitignore` | Excludes `.venv/`, caches, coverage artifacts, `.env`, `*.key`, `*.pub`, `testfleet/scratch-repo/`, `*.db*`, `*.log`, and `.DS_Store`. | Keeps secrets and generated artifacts out of git. |
 | `.python-version` | Pins Python `3.12` for `uv` and local environments. | Matches `pyproject.toml`. |
 | `.github/workflows/ci.yml` | GitHub Actions workflow (`verify` job on `ubuntu-latest`). | Sets up Node 24, `uv 0.13.13`, Python 3.12; runs `testfleet/make_repo.sh`, `make lint`, `make typecheck`, `make test-fast`, and `pytest -m "not network"`. |
 | `AGENTS.md` | Always-on workspace agent rule. | Instructs coding agents to update `FILE_STRUCTURE.md` whenever repository files change. |
-| `CHANGELOG.md` | Human-readable release and phase history. | Tracks `0.0.1` (Phase 0) through `0.5.0` (Phase 5). |
-| `DECISIONS.md` | Architectural decisions, pinned versions, `mcp==2.3.0` SDK findings, and Phase 0–5 design choices. | Updated at each phase gate. |
+| `CHANGELOG.md` | Human-readable release and phase history. | Tracks `0.0.1` (Phase 0) through `0.6.0` (Phase 6). |
+| `DECISIONS.md` | Architectural decisions, pinned versions, `mcp==2.3.0` SDK findings, and Phase 0–6 design choices. | Updated at each phase gate. |
 | `FILE_STRUCTURE.md` | Complete directory and file reference for the repository. | Updated whenever files are added, moved, or changed. |
-| `Makefile` | Common developer commands (`test`, `test-cov`, `test-fast`, `test-network`, `lint`, `typecheck`, `fleet-up`, `bench`, `bench-p1`..`bench-p5`). | Wraps `uv run` and `./testfleet/make_repo.sh`. |
+| `Makefile` | Common developer commands (`test`, `test-cov`, `test-fast`, `test-network`, `lint`, `typecheck`, `fleet-up`, `bench`, `bench-p1`..`bench-p6`). | Wraps `uv run` and `./testfleet/make_repo.sh`. |
 | `README.md` | Project summary, v1 scope notes, prerequisites, CLI usage (`serve`, `validate-config`, `keys`, `policy`, `evidence`, `pins`, `approvals`), and directory overview. | Entrypoint documentation for developers. |
-| `pyproject.toml` | Package config (`mcpgw`), dependencies (`mcp==2.3.0`, `pydantic>=2.0`, `httpx`, `pyyaml`, `anyio`), dev dependencies, `mcpgw` script entrypoint, `ruff` (line length 100), `mypy` (`strict = true` on `mcpgw.policy` and `mcpgw.provenance`), `pytest`, and `coverage` (`fail_under = 85`). | Build backend: `hatchling`. |
+| `pyproject.toml` | Package config (`mcpgw`), dependencies (`mcp==2.3.0`, `pydantic>=2.0`, `httpx`, `pyyaml`, `anyio`, `cryptography`, `opentelemetry-sdk`), dev dependencies, `mcpgw` script entrypoint, `ruff` (line length 100), `mypy` (`strict = true` on `mcpgw.policy` and `mcpgw.provenance`), `pytest`, and `coverage` (`fail_under = 85`). | Build backend: `hatchling`. |
 | `uv.lock` | Reproducible dependency lockfile generated by `uv`. | Used with `uv sync --locked` in CI. |
 
 ---
@@ -106,9 +107,9 @@ MCPGateway/
 | `src/mcpgw/__init__.py` | Package root exposing `__version__ = "0.0.1"`. |
 | `src/mcpgw/cli/__init__.py` | CLI package exports (`build_parser`, `main`). |
 | `src/mcpgw/cli/__main__.py` | Module entrypoint enabling `python -m mcpgw.cli`. |
-| `src/mcpgw/cli/app.py` | CLI (`serve`, `validate-config`, `keys new-apikey`, `policy check`, `evidence verify|tail`, `pins list|diff|approve|reject`, `approvals list|approve|deny`) with stderr-only logging and admin evidence logging. |
+| `src/mcpgw/cli/app.py` | CLI (`serve`, `validate-config`, `keys init|new-apikey`, `policy check`, `evidence verify|tail|export`, `pins list|diff|approve|reject`, `approvals list|approve|deny`) with stderr-only logging and admin evidence logging. |
 | `src/mcpgw/registry/__init__.py` | Exports config models, namespacing helpers, and `UpstreamRegistry`. |
-| `src/mcpgw/registry/config.py` | Pydantic v2 `ServerConfig`, `GatewayConfig`, `ListenConfig`, `PinsConfig`, `RunsConfig`, `InspectionConfig`, `FailureModesConfig`, `ApprovalsConfig`, `ResilienceConfig`, `StorageConfig`, identity models, `ConfigError`, and `load_config(path)`. |
+| `src/mcpgw/registry/config.py` | Pydantic v2 `ServerConfig`, `GatewayConfig`, `ListenConfig`, `PinsConfig`, `RunsConfig`, `InspectionConfig`, `FailureModesConfig`, `ApprovalsConfig`, `ResilienceConfig`, `EvidenceConfig`, `ObservabilityConfig`, `StorageConfig`, identity models, `ConfigError`, and `load_config(path)`. |
 | `src/mcpgw/registry/namespacing.py` | Pure `expose_name(alias, tool)` (<=64 chars with SHA-1 suffix), `ToolCatalog`, `build_catalog`, and `DuplicateExposedNameError`. |
 | `src/mcpgw/registry/registry.py` | `UpstreamRegistry` managing upstream startup, `refresh()`, `poll_health()` removal/restoration on recovery, retained route map for `error.upstream_unavailable`, and `tools/list_changed` forwarding. |
 | `src/mcpgw/identity/__init__.py` | Exports `RunContext`, `IdentityRecord`, `Authenticator`, and key helpers. |
@@ -127,14 +128,15 @@ MCPGateway/
 | `src/mcpgw/pins/__init__.py` | Exports canonical definition helpers and `PinStore`. |
 | `src/mcpgw/pins/canonical.py` | Pure `canonicalize_definition`, `canonical_definition_json`, `hash_definition` (NFC + whitespace-collapsed + sorted JSON + SHA-256), and `diff_definitions`. |
 | `src/mcpgw/pins/store.py` | SQLite WAL `PinStore` (`tool_pins` table, `tofu`/`hold` first-seen behavior, quarantine on hash drift or inspector severity, pending diff storage, `approve`/`reject`). |
-| `src/mcpgw/evidence/__init__.py` | Exports canonical hashing helpers and `EvidenceStore`. |
-| `src/mcpgw/evidence/canonical.py` | Pure `canonical_json`, `hash_arguments`, `compute_record_hash`, and `GENESIS_HASH`. |
-| `src/mcpgw/evidence/store.py` | SQLite WAL (`synchronous=FULL`) `EvidenceStore` (`append`, `tail`, `verify_chain` detecting edits, gaps, and reordered rows) and `format_evidence_row`. |
+| `src/mcpgw/evidence/__init__.py` | Exports canonical hashing helpers, Ed25519 key utilities, and `EvidenceStore`. |
+| `src/mcpgw/evidence/canonical.py` | Pure `canonical_json`, `hash_arguments`, `compute_record_hash`, `EVIDENCE_SCHEMA_VERSION`, and `GENESIS_HASH`. |
+| `src/mcpgw/evidence/keys.py` | Ed25519 keypair generation (`0o600`), passphrase encryption, `SigningKey`, `verify_checkpoint_signature`, and multi-file/bundle keyring loader. |
+| `src/mcpgw/evidence/store.py` | SQLite WAL (`synchronous=FULL`) `EvidenceStore` (`append`, `create_checkpoint`, `verify_chain` with keyring & schema migration, `iter_export_lines`, `tail`) and `format_evidence_row`. |
 | `src/mcpgw/edge/__init__.py` | Exports `GatewayServer`, `CircuitBreaker`, `CircuitState`, `Upstream`, `StdioUpstream`, `HttpUpstream`, `Health`, `create_upstream`, and typed upstream errors. |
 | `src/mcpgw/edge/errors.py` | Typed upstream errors: `UpstreamError`, `UpstreamTimeout`, and `UpstreamUnavailable`. |
 | `src/mcpgw/edge/resilience.py` | Per-upstream `CircuitBreaker` (`closed`, `open`, `half_open` single-probe state machine). |
 | `src/mcpgw/edge/upstream.py` | `Upstream` protocol, `StdioUpstream`, `HttpUpstream`, `_meta` forwarding, stderr pipe logging, and supervised restart backoff. |
-| `src/mcpgw/edge/gateway.py` | `GatewayServer` (`0.5.0`: auth, run binding, pins, fast/deep policy, budgets/loops, approvals & webhook, circuit breaker & idempotent retries, health polling, failure modes, evidence logging). |
+| `src/mcpgw/edge/gateway.py` | `GatewayServer` (`0.6.0`: auth, run binding, pins, fast/deep policy, budgets/loops, approvals & webhook, circuit breaker & idempotent retries, health polling, failure modes, Ed25519 checkpoints, OTel/Langfuse observability, evidence logging). |
 | `src/mcpgw/provenance/__init__.py` | Exports pure provenance normalization, fingerprinting, flow checks, and `RunStore` (`mypy` `strict = true`). |
 | `src/mcpgw/provenance/models.py` | Frozen dataclasses (`FingerprintSet`, `FlowResult`, `RunProvenance`, `DeepFacts`) and shingle/budget constants. |
 | `src/mcpgw/provenance/normalize.py` | Pure NFKC/zero-width/lowercase normalization, deterministic argument flattening, and bounded percent/base64 decoding. |
@@ -145,7 +147,10 @@ MCPGateway/
 | `src/mcpgw/approvals/models.py` | `ApprovalRecord`, `ApprovalScope`, `ApprovalStatus`, and `redact_args_preview` secret scrubber. |
 | `src/mcpgw/approvals/store.py` | SQLite WAL `ApprovalStore` supporting single-use `call`, `run`, and `window` scopes, denials, and expiry. |
 | `src/mcpgw/approvals/webhook.py` | Async Slack-compatible `WebhookNotifier` with bounded retries and redacted previews. |
-| `src/mcpgw/obs/__init__.py` | Placeholder for OpenTelemetry spans/metrics and Langfuse export (Phase 6). |
+| `src/mcpgw/obs/__init__.py` | Exports `TelemetryManager`, `LangfuseExporter`, `scrub_telemetry_text`, and `sanitize_attributes`. |
+| `src/mcpgw/obs/sanitize.py` | Credential/canary/raw-payload telemetry scrubber (`scrub_telemetry_text`, `sanitize_telemetry_value`, `sanitize_attributes`). |
+| `src/mcpgw/obs/telemetry.py` | `TelemetryManager` owning isolated OTel `TracerProvider` & `MeterProvider` (`mcpgw.tools.call`, `mcpgw.policy`, `mcpgw.inspect`, `mcpgw.upstream`, latency/decision/error/inspector/approval-wait metrics). |
+| `src/mcpgw/obs/langfuse.py` | Ordered async batched OTLP `LangfuseExporter` posting `run_id`-correlated spans to `/api/public/otel/v1/traces`. |
 | `src/mcpgw/creds/__init__.py` | Placeholder for credential broker and AES-GCM envelope encryption (Phase 8). |
 | `src/mcpgw/admin/__init__.py` | Placeholder for REST admin API and read-only dashboard (Phase 8). |
 
@@ -202,6 +207,7 @@ MCPGateway/
 | `tests/unit/test_phase3_pins_inspect.py` | Phase 3 unit & Hypothesis fuzz tests for definition inspector, canonical hashing, `PinStore`, `mcpgw pins` CLI, and `definition_severity_gte` policy. |
 | `tests/unit/test_phase4_provenance_inspect.py` | Phase 4 unit & Hypothesis tests for normalization, flow matchers, `RunStore` isolation/TTL/caps, argument/result inspectors, deep policy, and fail-closed degradation. |
 | `tests/unit/test_phase5_approvals_resilience.py` | Phase 5 unit tests for approval scopes/consumption/denial/expiry, Slack webhook retries & redaction, budget/loop boundaries, circuit breaker states, idempotent retries, and failure modes. |
+| `tests/unit/test_phase6_evidence_obs.py` | Phase 6 unit tests for `mcpgw keys init`, sign/verify roundtrip, full tamper matrix, key rotation, schema migration, deterministic JSONL export, OTel/Langfuse correlation, and telemetry hygiene scrubbing. |
 | `tests/integration/__init__.py` | Package marker for integration tests. |
 | `tests/integration/test_benign_fleet.py` | Parametrized `P0-01` tests for all 7 benign servers. |
 | `tests/integration/test_phase1_gateway.py` | Phase 1 integration tests (`P1-I-01`..`P1-I-09` + HTTP upstream) on stdio and HTTP. |
@@ -209,6 +215,7 @@ MCPGateway/
 | `tests/integration/test_phase3_gateway.py` | Phase 3 integration tests (`hold` mode, offline drift caught at restart, live `rugpull` quarantine + CLI approval restoration). |
 | `tests/integration/test_phase4_provenance_gateway.py` | Phase 4 integration tests for isolated `mcpgw/run_id` runs (`medium` binding) and 22 benign workflow traces with zero blocks. |
 | `tests/integration/test_phase5_approvals_chaos.py` | Phase 5 end-to-end tests: ask/webhook/CLI approve/consume retry, `flaky` circuit breaker & health removal/recovery, and 200-call concurrent chaos test with 20% failure rate. |
+| `tests/integration/test_phase6_crash_and_obs.py` | Phase 6 integration tests: `SIGKILL` WAL crash safety + chain recovery and end-to-end signed checkpoints + loopback Langfuse HTTP correlation. |
 | `tests/adversarial/__init__.py` | Package marker for adversarial tests. |
 | `tests/adversarial/test_adversarial_fleet.py` | Phase 0 adversarial fleet tests (`P0-02`..`P0-08` + HTTP). |
 | `tests/adversarial/test_phase2_adversarial.py` | Phase 2 adversarial tests (`P2-A-01`..`P2-A-03`). |
@@ -220,6 +227,7 @@ MCPGateway/
 | `tests/perf/test_phase3_corpus.py` | Phase 3 corpus accuracy (`recall >= 0.90`, `FPR <= 0.02`) and `phase-3.json` verification. |
 | `tests/perf/test_phase4_perf.py` | Phase 4 deep-path 10 KB `<10 ms` latency and benign trace verification (`phase-4.json`). |
 | `tests/perf/test_phase5_perf.py` | Phase 5 budget/loop overhead and SQLite approval roundtrip benchmark verification (`phase-5.json`). |
+| `tests/perf/test_phase6_perf.py` | Phase 6 Ed25519 checkpoint signing, OTel overhead, and verification speed verification (`phase-6.json`). |
 
 ---
 
@@ -234,7 +242,8 @@ MCPGateway/
 | `bench/phase3.py` | Phase 3 definition inspector corpus evaluation and canonical hash latency (`bench/results/phase-3.json`). |
 | `bench/phase4.py` | Phase 4 deep-path 10 KB latency and 24 benign trace benchmark (`bench/results/phase-4.json`). |
 | `bench/phase5.py` | Phase 5 budget/loop evaluation and SQLite approval roundtrip benchmark (`bench/results/phase-5.json`). |
-| `bench/results/phase-0.json` .. `phase-5.json` | Recorded per-phase benchmark outputs. |
+| `bench/phase6.py` | Phase 6 Ed25519 checkpoint, OTel overhead, and 1,000-row verification benchmark (`bench/results/phase-6.json`). |
+| `bench/results/phase-0.json` .. `phase-6.json` | Recorded per-phase benchmark outputs. |
 
 ---
 
@@ -243,5 +252,6 @@ MCPGateway/
 - `.venv/` — Local Python 3.12 virtual environment managed by `uv`.
 - `testfleet/scratch-repo/` — Disposable git repo generated by `testfleet/make_repo.sh`.
 - `*.db`, `*.db-wal`, `*.db-shm` — Local SQLite databases.
+- `.env` — Local untracked environment file for Langfuse and signing passphrase credentials.
 - `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `__pycache__/`, `.coverage` — Local tool caches.
 

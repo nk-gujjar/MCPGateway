@@ -2,7 +2,7 @@
 
 A verifiable MCP gateway: one MCP endpoint in front of every MCP server a client uses, with run-scoped provenance, tool definition pinning, policy enforcement, and signed hash-chained evidence.
 
-> **Status:** Phase 5 (Approvals, budgets/loop limits, circuit breakers, idempotent retries, and failure modes). Signed evidence checkpoints and OTel/Langfuse telemetry are added in Phase 6.
+> **Status:** Phase 6 (Signed Ed25519 evidence checkpoints, offline verification & JSONL export, and OpenTelemetry / Langfuse observability). Admin UI and credential broker are added in Phase 8.
 
 ## Scope Notes (v1 / Phase 2)
 
@@ -25,6 +25,9 @@ make lint typecheck test
 # Generate an API key and SHA-256 hash for HTTP clients
 uv run mcpgw keys new-apikey --identity ci-agent
 
+# Generate an Ed25519 signing keypair for evidence checkpoints (private key mode 0600)
+uv run mcpgw keys init --priv ./mcpgw.key --pub ./mcpgw.pub
+
 # Validate gateway and policy YAML configurations
 uv run mcpgw validate-config --config config/gateway.yaml
 uv run mcpgw policy check config/policy.yaml
@@ -35,9 +38,13 @@ uv run mcpgw serve --transport stdio --config config/gateway.yaml
 # Run over Streamable HTTP at /mcp (Path B for Claude Desktop via mcp-remote)
 uv run mcpgw serve --transport http --config config/gateway.yaml --host 127.0.0.1 --port 8787
 
-# Inspect and verify the tamper-evident evidence log
+# Inspect, export, and cryptographically verify the tamper-evident evidence log
 uv run mcpgw evidence tail --db ./mcpgw.db -n 20
-uv run mcpgw evidence verify --db ./mcpgw.db
+uv run mcpgw evidence verify --db ./mcpgw.db --pubkey ./mcpgw.pub
+uv run mcpgw evidence export --db ./mcpgw.db --include-checkpoints -o evidence.jsonl
+
+# Optional Langfuse telemetry: set LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, and LANGFUSE_BASE_URL in .env
+# and set observability.langfuse_enabled: true in gateway.yaml (enabled in config/gateway.desktop.yaml).
 
 # Inspect, diff, and approve/reject pinned tool definitions
 uv run mcpgw pins list --db ./mcpgw.db
@@ -52,7 +59,7 @@ uv run mcpgw approvals deny apr_1234567890ab --db ./mcpgw.db
 
 ## Layout
 
-- `src/mcpgw/` — gateway source package (`edge`, `registry`, `identity`, `policy`, `evidence`, `cli` active in Phase 2; remaining security/observability subpackages added in Phases 3–8)
+- `src/mcpgw/` — gateway source package (`edge`, `registry`, `identity`, `policy`, `pins`, `inspect`, `provenance`, `approvals`, `evidence`, `obs`, `cli` active through Phase 6; `admin` and `creds` added in Phase 8)
 - `config/` — gateway and policy YAML files (`gateway.yaml`, `policy.yaml`)
 - `testfleet/benign/` — pinned launchers for the 7 official reference MCP servers
 - `testfleet/adversarial/` — 7 adversarial MCP servers built with the official Python MCP SDK
