@@ -198,6 +198,10 @@ class EvidenceStore:
         """Close the underlying SQLite connection."""
         self._conn.close()
 
+    def ping(self) -> None:
+        """Verify the evidence SQLite connection is readable/writable."""
+        self._conn.execute("SELECT 1").fetchone()
+
     def append_sync(self, entry: EvidenceInput) -> EvidenceRow:
         """Append one hash-chained record synchronously inside an immediate transaction."""
         ts = entry.ts or datetime.now(tz=UTC).isoformat()

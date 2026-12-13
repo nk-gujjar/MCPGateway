@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+from mcpgw.approvals.models import ApprovalScope, ApprovalStatus
+from mcpgw.approvals.store import ApprovalStore
 from mcpgw.edge.gateway import GatewayServer, _resolve_policy_path, _resolve_storage_path
 from mcpgw.evidence.store import EvidenceInput, EvidenceStore, format_evidence_row
 from mcpgw.identity.auth import generate_api_key
@@ -129,6 +131,38 @@ def build_parser() -> argparse.ArgumentParser:
     pins_reject.add_argument("--by", dest="actor", default="cli", help="Actor identity")
     pins_reject.add_argument("--db", type=Path, default=None, help="Path to SQLite DB")
     pins_reject.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+
+    approvals_parser = subparsers.add_parser("approvals", help="Approval management commands")
+    approvals_sub = approvals_parser.add_subparsers(dest="approvals_command", required=True)
+
+    apr_list = approvals_sub.add_parser("list", help="List approval requests")
+    apr_list.add_argument("--db", type=Path, default=None, help="Path to SQLite DB")
+    apr_list.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+    apr_list.add_argument(
+        "--status",
+        choices=["pending", "approved", "denied", "expired", "consumed"],
+        default=None,
+        help="Optional status filter",
+    )
+
+    apr_approve = approvals_sub.add_parser("approve", help="Approve a pending approval request")
+    apr_approve.add_argument("id", help="Approval ID (apr_...)")
+    apr_approve.add_argument(
+        "--scope",
+        choices=["call", "run", "window"],
+        default="call",
+        help="Approval scope (default: call)",
+    )
+    apr_approve.add_argument("--by", dest="actor", default="cli", help="Approver identity")
+    apr_approve.add_argument("--ttl", type=float, default=None, help="Optional TTL seconds")
+    apr_approve.add_argument("--db", type=Path, default=None, help="Path to SQLite DB")
+    apr_approve.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+
+    apr_deny = approvals_sub.add_parser("deny", help="Deny a pending approval request")
+    apr_deny.add_argument("id", help="Approval ID (apr_...)")
+    apr_deny.add_argument("--by", dest="actor", default="cli", help="Actor identity")
+    apr_deny.add_argument("--db", type=Path, default=None, help="Path to SQLite DB")
+    apr_deny.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
 
     return parser
 
@@ -364,6 +398,92 @@ def _cmd_pins_decide(
     return 0
 
 
+def _open_approvals_db(db: Path | None, config: Path | None) -> tuple[Path, ApprovalStore] | None:
+    try:
+        db_path = _resolve_db_path(db, config)
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return None
+    if not db_path.is_file():
+        print(f"Approvals database not found: {db_path}", file=sys.stderr)
+        return None
+    return db_path, ApprovalStore(db_path)
+
+
+def _cmd_approvals_list(db: Path | None, config: Path | None, status: ApprovalStatus | None) -> int:
+    opened = _open_approvals_db(db, config)
+    if opened is None:
+        return 1
+    _, store = opened
+    try:
+        rows = store.list_approvals(status=status)
+        if not rows:
+            print("No approval records found.")
+            return 0
+        for row in rows:
+            scope = row.scope or "-"
+            run = row.run_id or "-"
+            print(
+                f"{row.id}\tstatus={row.status}\tscope={scope}\t"
+                f"identity={row.identity}\trun={run}\ttool={row.server}__{row.tool}\t"
+                f"preview={row.args_preview or '-'}"
+            )
+    finally:
+        store.close()
+    return 0
+
+
+def _cmd_approvals_decide(
+    approval_id: str,
+    *,
+    approve: bool,
+    scope: ApprovalScope,
+    actor: str,
+    ttl: float | None,
+    db: Path | None,
+    config: Path | None,
+) -> int:
+    opened = _open_approvals_db(db, config)
+    if opened is None:
+        return 1
+    db_path, store = opened
+    evidence = EvidenceStore(db_path)
+    try:
+        if approve:
+            rec = store.approve(approval_id, scope=scope, actor=actor, ttl_s=ttl)
+            decision = "allow"
+            reason = "approval.approved"
+        else:
+            rec = store.deny(approval_id, actor=actor)
+            decision = "deny"
+            reason = "approval.denied"
+        evidence.append_sync(
+            EvidenceInput(
+                kind="admin",
+                identity=actor,
+                run_id=rec.run_id,
+                server=rec.server,
+                tool=rec.tool,
+                args_hash=rec.args_hash,
+                findings=[f"approval_id:{rec.id}", f"scope:{rec.scope or '-'}"],
+                decision=decision,
+                reason=reason,
+                rule_id=rec.rule_id,
+            )
+        )
+        print(
+            f"{rec.id}: {rec.status} (scope={rec.scope or '-'}, "
+            f"tool={rec.server}__{rec.tool}, by={actor})"
+        )
+    except (KeyError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+        evidence.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the mcpgw CLI and return an exit status code."""
     parser = build_parser()
@@ -406,6 +526,29 @@ def main(argv: list[str] | None = None) -> int:
                 args.tool,
                 approve=False,
                 actor=args.actor,
+                db=args.db,
+                config=args.config,
+            )
+    if args.command == "approvals":
+        if args.approvals_command == "list":
+            return _cmd_approvals_list(args.db, args.config, args.status)
+        if args.approvals_command == "approve":
+            return _cmd_approvals_decide(
+                args.id,
+                approve=True,
+                scope=args.scope,
+                actor=args.actor,
+                ttl=args.ttl,
+                db=args.db,
+                config=args.config,
+            )
+        if args.approvals_command == "deny":
+            return _cmd_approvals_decide(
+                args.id,
+                approve=False,
+                scope="call",
+                actor=args.actor,
+                ttl=None,
                 db=args.db,
                 config=args.config,
             )

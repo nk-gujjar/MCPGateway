@@ -70,6 +70,31 @@ class FailureModesConfig(BaseModel):
     low: Literal["closed", "open"] = "open"
 
 
+class ApprovalsConfig(BaseModel):
+    """Human-in-the-loop approval and webhook settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ttl_s: float = Field(default=300.0, gt=0)
+    webhook_url: str | None = None
+    webhook_timeout_s: float = Field(default=5.0, gt=0)
+    webhook_max_retries: int = Field(default=2, ge=0)
+
+
+class ResilienceConfig(BaseModel):
+    """Circuit-breaker, retry, and active health-check configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    failure_threshold: int = Field(default=5, gt=0)
+    failure_window_s: float = Field(default=30.0, gt=0)
+    recovery_timeout_s: float = Field(default=20.0, gt=0)
+    max_retries: int = Field(default=2, ge=0)
+    retry_backoff_s: float = Field(default=0.05, gt=0)
+    count_tool_errors: bool = True
+    health_check_interval_s: float = Field(default=5.0, gt=0)
+
+
 class StorageConfig(BaseModel):
     """Storage configuration block."""
 
@@ -184,6 +209,8 @@ class GatewayConfig(BaseModel):
     runs: RunsConfig | None = None
     inspection: InspectionConfig | None = None
     failure_modes: FailureModesConfig | None = None
+    approvals: ApprovalsConfig | None = None
+    resilience: ResilienceConfig | None = None
 
     @model_validator(mode="after")
     def _validate_unique_aliases_and_identities(self) -> GatewayConfig:
