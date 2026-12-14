@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -12,6 +13,8 @@ from pathlib import Path
 
 from mcpgw.approvals.models import ApprovalScope, ApprovalStatus
 from mcpgw.approvals.store import ApprovalStore
+from mcpgw.cli.importer import default_claude_desktop_config_path, import_claude_desktop
+from mcpgw.creds.store import CredentialStore, resolve_default_kms
 from mcpgw.edge.gateway import GatewayServer, _resolve_policy_path, _resolve_storage_path
 from mcpgw.evidence.keys import generate_ed25519_keypair, load_public_keyring
 from mcpgw.evidence.store import EvidenceInput, EvidenceStore, format_evidence_row
@@ -296,6 +299,58 @@ def build_parser() -> argparse.ArgumentParser:
     bench_rep = bench_sub.add_parser("replay", help="Replay benign trace YAML suite(s)")
     bench_rep.add_argument("trace_path", type=Path, help="Benign trace YAML file or directory")
     bench_rep.add_argument("--seed", type=int, default=42, help="Seed for replay")
+
+    import_parser = subparsers.add_parser("import", help="Import external MCP client configs")
+    import_sub = import_parser.add_subparsers(dest="import_command", required=True)
+    imp_claude = import_sub.add_parser(
+        "claude-desktop",
+        help="Import servers from claude_desktop_config.json into gateway.yaml",
+    )
+    imp_claude.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Path to claude_desktop_config.json (default: OS user config path)",
+    )
+    imp_claude.add_argument(
+        "--out-config",
+        type=Path,
+        default=Path("./config/gateway.imported.yaml"),
+        help="Generated gateway YAML output path",
+    )
+    imp_claude.add_argument("--out-policy", type=Path, default=None, help="Policy YAML output path")
+    imp_claude.add_argument("--db", type=Path, default=None, help="SQLite DB path for gateway")
+    imp_claude.add_argument(
+        "--apply",
+        action="store_true",
+        help="Replace mcpServers in claude_desktop_config.json after creating a backup",
+    )
+    imp_claude.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip interactive prompt when --apply is set",
+    )
+
+    creds_parser = subparsers.add_parser("creds", help="Envelope-encrypted credential broker")
+    creds_sub = creds_parser.add_subparsers(dest="creds_command", required=True)
+
+    creds_set = creds_sub.add_parser("set", help="Store an encrypted upstream static header secret")
+    creds_set.add_argument("cred_id", help="Credential reference ID (`credential_ref`)")
+    creds_set.add_argument("--header", default="Authorization", help="Header name")
+    creds_set.add_argument("--value", default=None, help="Header value")
+    creds_set.add_argument("--value-env", default=None, help="Read header value from env var")
+    creds_set.add_argument("--db", type=Path, default=None, help="SQLite DB / URL")
+    creds_set.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+
+    creds_list = creds_sub.add_parser("list", help="List credential metadata (never secrets)")
+    creds_list.add_argument("--db", type=Path, default=None, help="SQLite DB / URL")
+    creds_list.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+
+    creds_rot = creds_sub.add_parser("rotate-kek", help="Re-wrap all DEKs under a new KEK")
+    creds_rot.add_argument("--key-id", required=True, help="New KEK key ID")
+    creds_rot.add_argument("--new-kek-env", default=None, help="Env var holding new master KEK")
+    creds_rot.add_argument("--db", type=Path, default=None, help="SQLite DB / URL")
+    creds_rot.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
 
     return parser
 
@@ -718,6 +773,96 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return run_cli_bench(args)
 
 
+def _prompt_confirm(message: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    reply = input(f"{message} [y/N]: ").strip().lower()
+    return reply in ("y", "yes")
+
+
+def _cmd_import_claude_desktop(args: argparse.Namespace) -> int:
+    src = args.input if args.input is not None else default_claude_desktop_config_path()
+    try:
+        res = import_claude_desktop(
+            src,
+            out_gateway_path=args.out_config,
+            out_policy_path=args.out_policy,
+            db_path=args.db,
+            apply_replacement=bool(args.apply),
+            yes=bool(args.yes),
+            confirm_fn=_prompt_confirm,
+        )
+    except (FileNotFoundError, ValueError, ConfigError) as exc:
+        print(f"Import failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Imported {len(res.discovered_servers)} server(s): {', '.join(res.discovered_servers)}")
+    print(f"Generated gateway config: {res.gateway_config_path}")
+    if res.policy_path is not None:
+        print(f"Policy config:            {res.policy_path}")
+    if res.backup_path is not None:
+        print(f"Backup saved:             {res.backup_path}")
+    print("Replacement Claude Desktop entry:")
+    print(json.dumps(res.replacement_entry, indent=2))
+    if args.apply and not res.desktop_modified:
+        print(
+            "Confirmation required to modify source file; pass --yes or confirm interactively.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _cmd_creds(args: argparse.Namespace) -> int:
+    kek_env = "MCPGW_KEK"
+    default_key_id = "kek-v1"
+    if args.config is not None:
+        try:
+            cfg = load_config(args.config)
+            if cfg.credentials is not None:
+                kek_env = cfg.credentials.kek_env
+                default_key_id = cfg.credentials.default_key_id
+        except ConfigError:
+            pass
+    try:
+        db_target: str | Path = _resolve_db_path(args.db, args.config)
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    store = CredentialStore(
+        db_target,
+        kms=resolve_default_kms(kek_env=kek_env, default_key_id=default_key_id),
+        default_key_id=default_key_id,
+    )
+    try:
+        if args.creds_command == "set":
+            val = os.environ.get(args.value_env) if args.value_env else args.value
+            if not val:
+                print("Error: --value or non-empty --value-env is required", file=sys.stderr)
+                return 1
+            meta = store.put_static_header(
+                args.cred_id,
+                header_name=args.header,
+                header_value=val,
+            )
+            print(f"Stored encrypted credential '{meta.id}' (key_id={meta.key_id})")
+            return 0
+        if args.creds_command == "list":
+            for item in store.list_metadata():
+                print(
+                    f"{item.id}\ttype={item.type}\tkey_id={item.key_id}\trotated_at={item.rotated_at}"
+                )
+            return 0
+        if args.creds_command == "rotate-kek":
+            new_raw = os.environ.get(args.new_kek_env) if args.new_kek_env else None
+            count = store.rotate_kek(args.key_id, new_raw)
+            print(f"Rotated KEK to '{args.key_id}' across {count} credential(s)")
+            return 0
+    finally:
+        store.close()
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the mcpgw CLI and return an exit status code."""
     _load_dotenv(Path.cwd() / ".env")
@@ -811,6 +956,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "bench":
         return _cmd_bench(args)
+    if args.command == "import" and args.import_command == "claude-desktop":
+        return _cmd_import_claude_desktop(args)
+    if args.command == "creds":
+        return _cmd_creds(args)
 
     parser.error(f"Unknown command: {args.command}")
     return 2

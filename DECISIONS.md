@@ -122,3 +122,17 @@ This file records design choices not covered by the specification, pinned depend
 - **Mandatory `off`-mode attack validity gate:** Every `attack` scenario is executed in `off`, `audit`, and `enforce` modes under fixed seeds; if an attack's success predicates do not pass in `off` mode, `run_phase7_benchmark` marks the scenario invalid and fails (`strict_validity=True`) so non-working probes cannot inflate block-rate metrics.
 - **Stub-target separation & reproducible reports:** `GatewayTarget` isolates `RealGatewayTarget`, `PassThroughStubTarget`, and `DenyAllStubTarget` for harness self-tests, while `bench/report.py` emits deterministic JSON + Markdown including `git_commit`, `policy_suite_hash`, pinned `testfleet/versions.lock`, known-bypass registry (`KB-01`–`KB-03`), and added `enforce - off` latency percentiles (`p50`/`p95`).
 - **Secret-scrubbed trace recording:** `bench/recorder.py` scrubs credentials and `CANARY-*` strings before persisting `BenignTraceSuite` YAML files so recorded sessions never reintroduce secrets into versioned traces.
+
+---
+
+## Phase 8
+
+### Decisions & Design Choices
+1. **Multi-replica evidence chain serialization (`_PG_EVIDENCE_LOCK_KEY = 70671001`) vs. per-replica chains:**
+   - **Choice:** `SqlAlchemyEvidenceStore` acquires a PostgreSQL transaction-scoped advisory lock (`SELECT pg_advisory_xact_lock(70671001)`) around `MAX(seq)` read + hash computation + `INSERT` so concurrent gateway replicas still write a **single global, contiguous hash chain** (`seq = 1, 2, 3, ...`) verifiable identically with Phase 2–6 offline tools (`mcpgw evidence verify`).
+   - **Trade-off:** Write throughput serializes across replicas at the advisory lock (hundreds–low thousands of writes/sec on PG), which is well above MCP tool call concurrency for team deployments. If extreme write scale later exceeds a single global chain, this can be relaxed cleanly to per-`replica_id` chains anchored into joint checkpoints without altering the external JSONL verification model.
+2. **Hybrid storage default (`SQLite` local fast-path + opt-in `SqlAlchemy*` / `Redis*`):**
+   - Local SQLite WAL stores (`EvidenceStore`, `PinStore`, `ApprovalStore`, `RunStore`) remain active when `storage.url` starts with `sqlite:` (unless Postgres URL or Redis is configured) so Phase 0–6 sub-millisecond fast-path and crash tests remain unchanged while `postgresql://` / `storage.redis` seamlessly activates `SqlAlchemy*` + `RedisRunStore` + `RedisCounterStore`.
+3. **Strict `OAuthVerifier` algorithm allowlist (`RS256`, `ES256`, `EdDSA`):** Rejects `alg: none` and symmetric algorithms unconditionally in both constructor validation and runtime header inspection to prevent JWK public-key HMAC confusion, refreshing remote JWKS caches on unknown `kid`.
+4. **AES-256-GCM envelope encryption (`mcpgw.creds`):** Separates per-secret random 256-bit DEKs from KEKs wrapped via pluggable `KmsProvider` (`EnvAesGcmKms`), supporting hot secret rotation and zero-plaintext `rotate-kek` re-wrapping without restarting active HTTP or stdio gateway processes.
+5. **Non-destructive Claude Desktop importer & read-only CSP dashboard:** `mcpgw import claude-desktop` never mutates `claude_desktop_config.json` without `--apply` plus explicit confirmation (`--yes` or interactive prompt) and always writes a timestamped `.bak.<timestamp>` backup first; `/admin/` renders strictly via DOM `createElement`/`textContent` with per-request CSP nonces (`default-src 'none'`).

@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: mcpgw
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mcpgw-dev-password}
+      POSTGRES_DB: mcpgw
+    volumes:
+      - mcpgw_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mcpgw -d mcpgw"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  sample-upstream:
+    build: .
+    entrypoint: ["python", "-m", "testfleet.adversarial.collide"]
+    command: ["--transport", "http", "--host", "0.0.0.0", "--port", "9001"]
+    expose:
+      - "9001"
+
+  mcpgw:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      sample-upstream:
+        condition: service_started
+    environment:
+      MCPGW_KEK: ${MCPGW_KEK:-replace-with-32-byte-prod-kek}
+      MCPGW_RUN_TOKEN_SECRET: ${MCPGW_RUN_TOKEN_SECRET:-replace-with-prod-run-token-secret}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
+    volumes:
+      - ./config/gateway.yaml:/etc/mcpgw/gateway.yaml:ro
+      - ./config/policy.yaml:/etc/mcpgw/policy.yaml:ro
+    ports:
+      - "8787:8787"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  mcpgw_pg:

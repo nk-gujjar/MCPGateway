@@ -408,8 +408,8 @@ rules:
     async def _broken_run_store(*args: Any, **kwargs: Any) -> Any:
         raise sqlite3.OperationalError("database locked")
 
-    gw.runs.resolve_run = _broken_run_store  # type: ignore[method-assign]
-    gw.runs.get_run_provenance = _broken_run_store  # type: ignore[method-assign]
+    gw.runs.resolve_run = _broken_run_store
+    gw.runs.get_run_provenance = _broken_run_store
     res_sink_fail = await gw._on_call_tool(
         _Ctx(),  # type: ignore[arg-type]
         types.CallToolRequestParams(

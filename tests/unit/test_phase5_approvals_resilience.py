@@ -512,7 +512,7 @@ rules:
     async def _broken_append(entry: Any) -> Any:
         raise sqlite3.OperationalError("evidence disk full")
 
-    gw.evidence.append = _broken_append  # type: ignore[method-assign]
+    gw.evidence.append = _broken_append
     low_ev_fail = await gw._on_call_tool(
         _Ctx(),  # type: ignore[arg-type]
         types.CallToolRequestParams(name="mut__write", arguments={}),
@@ -524,7 +524,7 @@ rules:
     def _broken_ping() -> None:
         raise sqlite3.OperationalError("evidence db unreachable")
 
-    gw.evidence.ping = _broken_ping  # type: ignore[method-assign]
+    gw.evidence.ping = _broken_ping
     high_ev_fail = await gw._on_call_tool(
         _Ctx(),  # type: ignore[arg-type]
         types.CallToolRequestParams(name="idem__read", arguments={}),
@@ -533,8 +533,8 @@ rules:
     assert "error.failclosed" in high_ev_fail.content[0].text  # type: ignore[union-attr]
 
     # Recover EvidenceStore -> buffer drains on next write
-    gw.evidence.append = real_append  # type: ignore[method-assign]
-    gw.evidence.ping = lambda: None  # type: ignore[method-assign]
+    gw.evidence.append = real_append
+    gw.evidence.ping = lambda: None
     assert not (
         await gw._on_call_tool(
             _Ctx(),  # type: ignore[arg-type]

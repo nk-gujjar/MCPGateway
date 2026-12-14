@@ -2,6 +2,14 @@
 
 All notable changes to `mcpgw` are documented in this file.
 
+## [1.0.0] - Phase 8 (Team mode and hardening)
+- Implemented OAuth 2.1 resource-server JWT validation (`mcpgw.identity.oauth.OAuthVerifier`) with strict `alg` allowlist (rejecting `none`/symmetric confusion), required claim checks (`sub`, `exp`, `aud`, `iss`), static/remote JWKS caching, and zero-passthrough client token termination at `_BearerAuthMiddleware`.
+- Implemented gateway-issued HMAC-SHA256 run tokens (`mcpgw.identity.tokens`: `issue_run_token`, `verify_run_token`, `POST /control/run-tokens`, `X-MCPGW-Run-Token` / `_meta["mcpgw/run_token"]`) establishing **`strong`** run binding with clean fallback on tampered/expired/foreign tokens.
+- Implemented AES-256-GCM envelope-encrypted credential broker (`mcpgw.creds`: `EnvAesGcmKms`, `KmsProvider`, `CredentialStore`), outbound attachment on `HttpUpstream`, secret stripping on `StdioUpstream`, `mcpgw creds set|list|rotate-kek` CLI commands, and hot rotation without restarts.
+- Implemented multi-replica HA storage (`mcpgw.storage`: `SqlAlchemyEvidenceStore` with PostgreSQL `pg_advisory_xact_lock(70671001)` serialized global hash chain, `SqlAlchemyPinStore`, `SqlAlchemyApprovalStore`, `SqlAlchemyRunStore`, plus `RedisRunStore`, `RedisCounterStore`, and `InMemoryRedis`).
+- Implemented read-only Admin REST API & hardened dashboard (`mcpgw.admin`: `/healthz`, `/admin/`, `/admin/api/{overview,decisions,pins,approvals,health}`) with strict CSP nonces, `X-Frame-Options: DENY`, and zero `innerHTML`.
+- Added `mcpgw import claude-desktop` CLI & importer (`mcpgw.cli.importer`) with backup creation and generated valid YAML configs, non-root `Dockerfile`, `docker-compose.yml` (`postgres` + `redis` + `gateway`), `.dockerignore`, `docs/QUICKSTART.md`, and `docs/THREAT_MODEL.md`.
+
 ## [0.7.0] - Phase 7 (Benchmark & verification harness)
 - Implemented declarative Phase 7 benchmark suite in `bench/` (`schema.py`, `runner.py`, `metrics.py`, `recorder.py`, `report.py`, `phase7.py`) running every scenario across `off`, `audit`, and `enforce` modes with mandatory baseline `off`-mode validity enforcement and stub-gateway self-tests (`PassThroughStubTarget`, `DenyAllStubTarget`).
 - Added 11 built-in YAML attack scenarios (`s01_trifecta` through `s11_approval_bypass_probe`), secret-scrubbed benign trace recorder/replayer with 25-call `default_benign.yaml` replay suite, and optional seeded `--llm-agent` driver hook.

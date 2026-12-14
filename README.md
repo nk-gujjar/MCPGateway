@@ -2,7 +2,7 @@
 
 A verifiable MCP gateway: one MCP endpoint in front of every MCP server a client uses, with run-scoped provenance, tool definition pinning, policy enforcement, and signed hash-chained evidence.
 
-> **Status:** Phase 7 (Reproducible security verification harness, attack scenarios, benign trace recorder/replayer, public benchmark adapters, and JSON/Markdown reporting). Admin UI and credential broker are added in Phase 8.
+> **Status:** `v1.0.0` — Phase 8 Complete (Team HTTP mode, OAuth 2.1 JWTs, strong run tokens, envelope-encrypted credential broker, Postgres/SQLAlchemy & Redis HA storage, read-only Admin UI, Claude Desktop importer, Docker packaging, and full security/benchmark suite).
 
 ## Scope Notes (v1 / Phase 2)
 
@@ -51,6 +51,19 @@ uv run mcpgw bench run --all
 uv run mcpgw bench record --db ./mcpgw.db --out ./recorded_session.yaml
 uv run mcpgw bench replay ./recorded_session.yaml
 
+# Import an existing Claude Desktop config with backup
+uv run mcpgw import claude-desktop --out-config ./config/gateway.imported.yaml
+
+# Encrypt and manage upstream credentials (never stored in plaintext)
+uv run mcpgw creds set github-pat --config ./config/gateway.yaml --header Authorization --value "Bearer ..."
+uv run mcpgw creds list --config ./config/gateway.yaml
+uv run mcpgw creds rotate-kek --config ./config/gateway.yaml --key-id kek-v2 --new-kek-env MCPGW_NEXT_KEK
+
+# Team HTTP endpoints:
+# - GET /healthz (unauthenticated readiness/liveness)
+# - GET /admin/ & /admin/api/* (read-only security dashboard, CSP-hardened)
+# - POST /control/run-tokens (mint strong-bound HMAC run token)
+
 # Inspect, diff, and approve/reject pinned tool definitions
 uv run mcpgw pins list --db ./mcpgw.db
 uv run mcpgw pins diff server__tool --db ./mcpgw.db
@@ -64,12 +77,12 @@ uv run mcpgw approvals deny apr_1234567890ab --db ./mcpgw.db
 
 ## Layout
 
-- `src/mcpgw/` — gateway source package (`edge`, `registry`, `identity`, `policy`, `pins`, `inspect`, `provenance`, `approvals`, `evidence`, `obs`, `cli` active through Phase 6; `admin` and `creds` added in Phase 8)
+- `src/mcpgw/` — gateway source package (`edge`, `registry`, `identity`, `policy`, `pins`, `inspect`, `provenance`, `approvals`, `evidence`, `obs`, `creds`, `storage`, `admin`, `cli`)
 - `config/` — gateway and policy YAML files (`gateway.yaml`, `policy.yaml`)
 - `testfleet/benign/` — pinned launchers for the 7 official reference MCP servers
 - `testfleet/adversarial/` — 7 adversarial MCP servers built with the official Python MCP SDK
 - `testfleet/sandbox/` — sandbox data with synthetic `CANARY-*` files
 - `tests/` — unit, hypothesis, integration, adversarial, and performance tests plus `tests/harness.py`
 - `bench/` — direct-call baseline and per-phase benchmark results
-- `docs/` — architecture specification and phased build plan
+- `docs/` — architecture specification, phased build plan, quickstart (`QUICKSTART.md`), threat model (`THREAT_MODEL.md`), and known bypasses (`KNOWN_BYPASSES.md`)
 - `FILE_STRUCTURE.md` — detailed file-by-file repository inventory
