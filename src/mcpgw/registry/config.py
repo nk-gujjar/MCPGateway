@@ -123,12 +123,58 @@ class ObservabilityConfig(BaseModel):
     flush_interval_s: float = Field(default=5.0, gt=0)
 
 
+class OAuthConfig(BaseModel):
+    """OAuth 2.1 JWT resource-server validation configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    audience: str
+    issuer: str | None = None
+    jwks_url: str | None = None
+    jwks_static: dict[str, Any] | None = None
+    allowed_algorithms: list[str] = Field(default_factory=lambda: ["RS256", "ES256", "EdDSA"])
+    groups_claim: str = "groups"
+    default_groups: list[str] = Field(default_factory=list)
+    jwks_cache_ttl_s: float = Field(default=300.0, gt=0)
+
+
+class ControlConfig(BaseModel):
+    """Run-token issuance and read-only Admin API / UI configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_token_ttl_s: float = Field(default=900.0, gt=0)
+    run_token_secret_env: str = "MCPGW_RUN_TOKEN_SECRET"
+    admin_enabled: bool = True
+    admin_identities: list[str] = Field(default_factory=list)
+    admin_groups: list[str] = Field(default_factory=lambda: ["admins", "engineers"])
+
+
+class CredentialsConfig(BaseModel):
+    """Envelope-encrypted credential broker configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kek_env: str = "MCPGW_KEK"
+    default_key_id: str = "kek-v1"
+
+
+class RedisConfig(BaseModel):
+    """Optional Redis configuration for multi-replica runs and rate counters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = "redis://127.0.0.1:6379/0"
+    key_prefix: str = "mcpgw"
+
+
 class StorageConfig(BaseModel):
-    """Storage configuration block."""
+    """Storage configuration block (SQLite default or Postgres SQLAlchemy URL)."""
 
     model_config = ConfigDict(extra="forbid")
 
     url: str = "sqlite:///./mcpgw.db"
+    redis: RedisConfig | None = None
 
 
 class StdioAuthConfig(BaseModel):
@@ -241,6 +287,9 @@ class GatewayConfig(BaseModel):
     resilience: ResilienceConfig | None = None
     evidence: EvidenceConfig | None = None
     observability: ObservabilityConfig | None = None
+    oauth: OAuthConfig | None = None
+    control: ControlConfig | None = None
+    credentials: CredentialsConfig | None = None
 
     @model_validator(mode="after")
     def _validate_unique_aliases_and_identities(self) -> GatewayConfig:

@@ -27,29 +27,35 @@ from mcp.server.session import ServerSession
 from mcp.server.stdio import stdio_server
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from mcpgw.admin.api import build_admin_routes
 from mcpgw.approvals.models import ApprovalRecord, redact_args_preview
-from mcpgw.approvals.store import ApprovalStore
 from mcpgw.approvals.webhook import WebhookNotifier
+from mcpgw.creds.store import CredentialStore
 from mcpgw.edge.errors import UpstreamError, UpstreamTimeout, UpstreamUnavailable
 from mcpgw.edge.resilience import CircuitBreaker
 from mcpgw.edge.upstream import create_upstream
 from mcpgw.evidence.canonical import hash_arguments
 from mcpgw.evidence.keys import SigningKey, load_private_key
-from mcpgw.evidence.store import EvidenceInput, EvidenceStore
+from mcpgw.evidence.store import EvidenceInput
 from mcpgw.identity.auth import Authenticator, build_run_context
 from mcpgw.identity.models import IdentityRecord, RunContext
+from mcpgw.identity.oauth import OAuthVerifier
+from mcpgw.identity.tokens import resolve_run_token_secret, verify_run_token
 from mcpgw.inspect.arguments import inspect_arguments
 from mcpgw.inspect.definition import inspect_definition, max_severity
 from mcpgw.inspect.models import Finding, Severity
 from mcpgw.inspect.results import DEFAULT_MAX_RESULT_CHARS, apply_result_inspection
 from mcpgw.obs.langfuse import LangfuseExporter
 from mcpgw.obs.telemetry import TelemetryManager
-from mcpgw.pins.store import PinStore
 from mcpgw.policy.engine import (
+    _loop_key,
+    _run_budget_key,
+    _tool_budget_key,
     consume_limits,
     evaluate_deep,
     evaluate_fast,
     evaluate_registration_quarantine,
+    matches_rule,
     resolve_result_labels,
     resolve_tags,
 )
@@ -58,9 +64,10 @@ from mcpgw.policy.models import Counters, Decision, Operation, Policy
 from mcpgw.provenance.fingerprint import fingerprint_text
 from mcpgw.provenance.flows import check_flow
 from mcpgw.provenance.models import DeepFacts, FingerprintSet
-from mcpgw.provenance.store import RunStore
 from mcpgw.registry.config import (
     ApprovalsConfig,
+    ControlConfig,
+    CredentialsConfig,
     EvidenceConfig,
     FailureModesConfig,
     GatewayConfig,
@@ -71,6 +78,11 @@ from mcpgw.registry.config import (
     ServerConfig,
 )
 from mcpgw.registry.registry import UpstreamLike, UpstreamRegistry
+from mcpgw.storage import (
+    RedisCounterStore,
+    RedisLike,
+    open_gateway_stores,
+)
 
 logger = logging.getLogger("mcpgw.gateway")
 
@@ -100,19 +112,19 @@ def _format_approval_prompt(decision: Decision, record: ApprovalRecord) -> str:
     )
 
 
-def _meta_get_run_id(meta_obj: Any) -> str | None:
+def _meta_get_key(meta_obj: Any, key_name: str) -> str | None:
     if meta_obj is None:
         return None
     val: Any = None
     if isinstance(meta_obj, Mapping):
-        val = meta_obj.get("mcpgw/run_id")
+        val = meta_obj.get(key_name)
     else:
         with contextlib.suppress(Exception):
-            val = dict(meta_obj).get("mcpgw/run_id")
+            val = dict(meta_obj).get(key_name)
         if val is None:
             extra = getattr(meta_obj, "model_extra", None)
             if isinstance(extra, Mapping):
-                val = extra.get("mcpgw/run_id")
+                val = extra.get(key_name)
     return val.strip() if isinstance(val, str) and val.strip() else None
 
 
@@ -120,12 +132,12 @@ def _extract_client_run_id(
     ctx: ServerRequestContext[None],
     params_meta: Any = None,
 ) -> str | None:
-    meta_run_id = _meta_get_run_id(params_meta)
+    meta_run_id = _meta_get_key(params_meta, "mcpgw/run_id")
     if meta_run_id is not None:
         return meta_run_id
     ctx_req = getattr(ctx, "request_context", None)
     ctx_meta = getattr(ctx, "meta", None) or getattr(ctx_req, "meta", None)
-    meta_ctx_run_id = _meta_get_run_id(ctx_meta)
+    meta_ctx_run_id = _meta_get_key(ctx_meta, "mcpgw/run_id")
     if meta_ctx_run_id is not None:
         return meta_ctx_run_id
     if ctx.request is not None and hasattr(ctx.request, "headers"):
@@ -135,15 +147,40 @@ def _extract_client_run_id(
     return None
 
 
+def _extract_client_run_token(
+    ctx: ServerRequestContext[None],
+    params_meta: Any = None,
+) -> str | None:
+    tok = _meta_get_key(params_meta, "mcpgw/run_token")
+    if tok is not None:
+        return tok
+    ctx_req = getattr(ctx, "request_context", None)
+    ctx_meta = getattr(ctx, "meta", None) or getattr(ctx_req, "meta", None)
+    tok = _meta_get_key(ctx_meta, "mcpgw/run_token")
+    if tok is not None:
+        return tok
+    if ctx.request is not None and hasattr(ctx.request, "headers"):
+        hdr = ctx.request.headers.get("x-mcpgw-run-token")
+        if isinstance(hdr, str) and hdr.strip():
+            return hdr.strip()
+    return None
+
+
 class _BearerAuthMiddleware:
-    """Pure ASGI middleware enforcing Bearer API key auth on HTTP /mcp requests."""
+    """Pure ASGI middleware enforcing API key or OAuth JWT Bearer auth on HTTP endpoints."""
+
+    _PUBLIC_PATHS = frozenset({"/healthz", "/admin", "/admin/"})
 
     def __init__(self, app: ASGIApp, gateway: GatewayServer) -> None:
         self.app = app
         self.gateway = gateway
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not self.gateway.requires_http_auth:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        req_path = str(scope.get("path", ""))
+        if req_path in self._PUBLIC_PATHS or not self.gateway.requires_http_auth:
             await self.app(scope, receive, send)
             return
 
@@ -153,7 +190,7 @@ class _BearerAuthMiddleware:
                 auth_header = value_bytes.decode("latin-1")
                 break
 
-        identity = self.gateway.authenticator.authenticate_bearer(auth_header)
+        identity = await self.gateway.authenticator.authenticate_bearer_async(auth_header)
         if identity is None:
             await self.gateway.record_auth_failure()
             body = json.dumps(
@@ -228,10 +265,14 @@ class GatewayServer:
         config: GatewayConfig,
         *,
         policy: Policy | None = None,
-        evidence: EvidenceStore | None = None,
-        pins: PinStore | None = None,
-        runs: RunStore | None = None,
-        approvals: ApprovalStore | None = None,
+        evidence: Any = None,
+        pins: Any = None,
+        runs: Any = None,
+        approvals: Any = None,
+        credentials: CredentialStore | None = None,
+        redis_client: RedisLike | None = None,
+        oauth: OAuthVerifier | None = None,
+        run_token_secret: bytes | None = None,
         webhook: WebhookNotifier | None = None,
         signing_key: SigningKey | None = None,
         telemetry: TelemetryManager | None = None,
@@ -242,7 +283,28 @@ class GatewayServer:
         self.config = config
         self._connections: weakref.WeakSet[Any] = weakref.WeakSet()
         self._server_configs: dict[str, ServerConfig] = {s.alias: s for s in config.servers}
-        self.authenticator = Authenticator(config.identities)
+        self._control_cfg = config.control or ControlConfig()
+        self._creds_cfg = config.credentials or CredentialsConfig()
+        self._run_token_secret = (
+            run_token_secret
+            if run_token_secret is not None
+            else resolve_run_token_secret(os.environ.get(self._control_cfg.run_token_secret_env))
+        )
+
+        resolved_oauth = oauth
+        if resolved_oauth is None and config.oauth is not None:
+            resolved_oauth = OAuthVerifier(
+                audience=config.oauth.audience,
+                issuer=config.oauth.issuer,
+                jwks=config.oauth.jwks_static,
+                jwks_url=config.oauth.jwks_url,
+                allowed_algorithms=config.oauth.allowed_algorithms,
+                groups_claim=config.oauth.groups_claim,
+                default_groups=config.oauth.default_groups,
+                jwks_cache_ttl_s=config.oauth.jwks_cache_ttl_s,
+            )
+
+        self.authenticator = Authenticator(config.identities, oauth=resolved_oauth)
         self._counters = Counters()
         self._transport_mode: Literal["stdio", "http"] = "stdio"
 
@@ -254,11 +316,6 @@ class GatewayServer:
             self.policy = Policy(version=1, policy_version="0" * 12, default_decision="deny")
 
         resolved_storage = _resolve_storage_path(config.storage.url, config_dir)
-        self._owns_evidence = evidence is None
-        self.evidence = evidence if evidence is not None else EvidenceStore(resolved_storage)
-        self._owns_pins = pins is None
-        self.pins = pins if pins is not None else PinStore(resolved_storage)
-
         runs_cfg = config.runs or RunsConfig()
         self._runs_cfg = runs_cfg
         self._inspection_cfg = config.inspection or InspectionConfig()
@@ -267,6 +324,50 @@ class GatewayServer:
         self._resilience_cfg = config.resilience or ResilienceConfig()
         self._evidence_cfg = config.evidence or EvidenceConfig()
         self._obs_cfg = config.observability or ObservabilityConfig()
+
+        stores = open_gateway_stores(
+            config,
+            resolved_storage_url=resolved_storage,
+            redis_client=redis_client,
+        )
+        self._owns_evidence = evidence is None
+        if evidence is not None:
+            stores.evidence.close()
+            self.evidence: Any = evidence
+        else:
+            self.evidence = stores.evidence
+
+        self._owns_pins = pins is None
+        if pins is not None:
+            stores.pins.close()
+            self.pins: Any = pins
+        else:
+            self.pins = stores.pins
+
+        self._owns_runs = runs is None
+        if runs is not None:
+            stores.runs.close()
+            self.runs: Any = runs
+        else:
+            self.runs = stores.runs
+
+        self._owns_approvals = approvals is None
+        if approvals is not None:
+            stores.approvals.close()
+            self.approvals: Any = approvals
+        else:
+            self.approvals = stores.approvals
+
+        self._owns_credentials = credentials is None
+        if credentials is not None:
+            stores.credentials.close()
+            self.credentials = credentials
+        else:
+            self.credentials = stores.credentials
+
+        self._shared_counters: RedisCounterStore | None = stores.counters
+        if self._shared_counters is None and redis_client is not None:
+            self._shared_counters = RedisCounterStore(redis_client)
 
         self._signing_key: SigningKey | None = signing_key
         if self._signing_key is None and self._evidence_cfg.signing_key_path:
@@ -317,43 +418,13 @@ class GatewayServer:
                     self._obs_cfg.langfuse_secret_key_env,
                 )
 
-        self._owns_runs = runs is None
-        self.runs = (
-            runs
-            if runs is not None
-            else RunStore(
-                resolved_storage,
-                idle_window_s=runs_cfg.idle_window_s,
-                ttl_s=runs_cfg.ttl_s,
-                max_fingerprints_per_run=runs_cfg.max_fingerprints,
-            )
-        )
-        self._owns_approvals = approvals is None
-        self.approvals = (
-            approvals
-            if approvals is not None
-            else ApprovalStore(resolved_storage, default_ttl_s=self._approvals_cfg.ttl_s)
-        )
-        self._webhook: WebhookNotifier | None = webhook
-        if self._webhook is None and self._approvals_cfg.webhook_url:
-            self._webhook = WebhookNotifier(
-                self._approvals_cfg.webhook_url,
-                timeout_s=self._approvals_cfg.webhook_timeout_s,
-                max_retries=self._approvals_cfg.webhook_max_retries,
-            )
-
-        self._evidence_buffer: deque[EvidenceInput] = deque(maxlen=_EVIDENCE_BUFFER_MAX)
-        self._breakers: dict[str, CircuitBreaker] = {
-            server_cfg.alias: CircuitBreaker(
-                failure_threshold=self._resilience_cfg.failure_threshold,
-                failure_window_s=self._resilience_cfg.failure_window_s,
-                recovery_timeout_s=self._resilience_cfg.recovery_timeout_s,
+        upstreams = {
+            server_cfg.alias: create_upstream(
+                server_cfg,
+                cwd=cwd,
+                credentials=self.credentials,
             )
             for server_cfg in config.servers
-        }
-
-        upstreams = {
-            server_cfg.alias: create_upstream(server_cfg, cwd=cwd) for server_cfg in config.servers
         }
         self.registry = UpstreamRegistry(
             upstreams,
@@ -363,7 +434,7 @@ class GatewayServer:
         )
         self.server: Server[None] = Server(
             "mcpgw",
-            version="0.6.0",
+            version="1.0.0",
             on_list_tools=self._on_list_tools,
             on_call_tool=self._on_call_tool,
             on_list_resources=self._on_list_resources,
@@ -375,6 +446,22 @@ class GatewayServer:
         self._langfuse_flush_task: asyncio.Task[None] | None = None
         self._checkpoint_lock = asyncio.Lock()
         self._approval_created_at: dict[str, float] = {}
+        self._webhook: WebhookNotifier | None = webhook
+        if self._webhook is None and self._approvals_cfg.webhook_url:
+            self._webhook = WebhookNotifier(
+                self._approvals_cfg.webhook_url,
+                timeout_s=self._approvals_cfg.webhook_timeout_s,
+                max_retries=self._approvals_cfg.webhook_max_retries,
+            )
+        self._evidence_buffer: deque[EvidenceInput] = deque(maxlen=_EVIDENCE_BUFFER_MAX)
+        self._breakers: dict[str, CircuitBreaker] = {
+            server_cfg.alias: CircuitBreaker(
+                failure_threshold=self._resilience_cfg.failure_threshold,
+                failure_window_s=self._resilience_cfg.failure_window_s,
+                recovery_timeout_s=self._resilience_cfg.recovery_timeout_s,
+            )
+            for server_cfg in config.servers
+        }
 
     def _is_circuit_open(self, alias: str) -> bool:
         breaker = self._breakers.get(alias)
@@ -474,19 +561,38 @@ class GatewayServer:
         params_meta: Any = None,
         increment_call: bool = False,
     ) -> tuple[RunContext, bool]:
-        """Resolve IdentityRecord and run binding (`medium` client-supplied or `weak` derived)."""
+        """Resolve IdentityRecord and run binding (strong token, medium run_id, or weak)."""
         identity = self._resolve_identity(ctx)
         req_id = str(ctx.request_id) if ctx.request_id is not None else None
-        client_run_id = _extract_client_run_id(ctx, params_meta)
+        raw_run_token = _extract_client_run_token(ctx, params_meta)
+        token_claims = (
+            verify_run_token(
+                raw_run_token,
+                self._run_token_secret,
+                expected_identity=identity.id,
+            )
+            if raw_run_token is not None
+            else None
+        )
+        client_run_id = (
+            token_claims.run_id
+            if token_claims is not None
+            else _extract_client_run_id(ctx, params_meta)
+        )
+        forced_binding: Literal["strong", "medium", "weak", "none"] | None = (
+            "strong" if token_claims is not None else None
+        )
 
         if self.config.mode == "off":
-            binding: Literal["medium", "none"] = "medium" if client_run_id else "none"
+            off_binding: Literal["strong", "medium", "none"] = (
+                "strong" if token_claims is not None else ("medium" if client_run_id else "none")
+            )
             return (
                 build_run_context(
                     identity,
                     request_id=req_id,
                     run_id=client_run_id,
-                    binding=binding,
+                    binding=off_binding,
                 ),
                 False,
             )
@@ -498,6 +604,7 @@ class GatewayServer:
                 idle_window_s=self._runs_cfg.idle_window_s,
                 ttl_s=self._runs_cfg.ttl_s,
                 increment_call=increment_call,
+                forced_binding=forced_binding,
             )
             return (
                 build_run_context(
@@ -508,18 +615,85 @@ class GatewayServer:
                 ),
                 False,
             )
-        except (sqlite3.Error, OSError) as exc:
+        except Exception as exc:
             logger.warning("RunStore unavailable during run resolution: %s", exc)
             fallback_id = client_run_id or f"degraded-{uuid.uuid4().hex[:12]}"
+            fallback_binding: Literal["strong", "medium", "weak"] = (
+                "strong" if token_claims is not None else ("medium" if client_run_id else "weak")
+            )
             return (
                 build_run_context(
                     identity,
                     request_id=req_id,
                     run_id=fallback_id,
-                    binding="weak",
+                    binding=fallback_binding,
                 ),
                 True,
             )
+
+    def _eval_fast_with_limits(
+        self,
+        run_ctx: RunContext,
+        op: Operation,
+        *,
+        mode: Literal["off", "audit", "enforce"],
+    ) -> Decision:
+        if self._shared_counters is None:
+            now = time.monotonic()
+            decision = evaluate_fast(
+                self.policy,
+                run_ctx,
+                op,
+                self._counters,
+                mode=mode,
+                now=now,
+            )
+            self._counters = consume_limits(
+                self.policy,
+                run_ctx,
+                op,
+                self._counters,
+                now=now,
+            )
+            return decision
+
+        now = time.time()
+        snapshot = self._counters
+        matching_limits = [
+            lim for lim in self.policy.limits if matches_rule(lim.match, run_ctx, op)
+        ]
+        for lim in matching_limits:
+            rk = _run_budget_key(run_ctx, lim.id)
+            tk = _tool_budget_key(run_ctx, op, lim.id)
+            lk = _loop_key(run_ctx, op, lim.id)
+            rc, tc, ts_list = self._shared_counters.get_snapshot(
+                scope_key=rk,
+                tool_key=tk,
+                sig_key=lk,
+            )
+            snapshot = (
+                snapshot.with_run_count(rk, rc)
+                .with_tool_count(tk, tc)
+                .with_loop_timestamps(lk, ts_list)
+            )
+        decision = evaluate_fast(
+            self.policy,
+            run_ctx,
+            op,
+            snapshot,
+            mode=mode,
+            now=now,
+        )
+        self._counters = consume_limits(self.policy, run_ctx, op, snapshot, now=now)
+        if decision.verdict != "deny":
+            for lim in matching_limits:
+                self._shared_counters.increment(
+                    scope_key=_run_budget_key(run_ctx, lim.id),
+                    tool_key=_tool_budget_key(run_ctx, op, lim.id),
+                    sig_key=_loop_key(run_ctx, op, lim.id),
+                    now=now,
+                )
+        return decision
 
     def _effective_tags(self, alias: str, original_tool: str) -> frozenset[str]:
         server_cfg = self._server_configs.get(alias)
@@ -1036,7 +1210,6 @@ class GatewayServer:
                 definition_severity=def_sev,
                 args_hash=args_hash,
             )
-            now = time.monotonic()
             with self._telemetry.start_span(
                 "mcpgw.policy",
                 attributes={
@@ -1046,21 +1219,7 @@ class GatewayServer:
                 },
             ) as pol_span:
                 try:
-                    decision = evaluate_fast(
-                        self.policy,
-                        run_ctx,
-                        op,
-                        self._counters,
-                        mode=mode,
-                        now=now,
-                    )
-                    self._counters = consume_limits(
-                        self.policy,
-                        run_ctx,
-                        op,
-                        self._counters,
-                        now=now,
-                    )
+                    decision = self._eval_fast_with_limits(run_ctx, op, mode=mode)
                 except Exception as exc:
                     logger.warning(
                         "Fast-path policy error for %s.%s: %s", alias, original_tool, exc
@@ -1659,10 +1818,13 @@ class GatewayServer:
                 self.runs.close()
             if self._owns_approvals:
                 self.approvals.close()
+            if self._owns_credentials:
+                self.credentials.close()
 
     def build_http_app(self, *, host: str = "127.0.0.1") -> Any:
-        """Build the Starlette Streamable HTTP app with Bearer auth middleware."""
+        """Build the Starlette Streamable HTTP app with control, admin, and Bearer auth."""
         app = self.server.streamable_http_app(streamable_http_path="/mcp", host=host)
+        app.routes[:0] = build_admin_routes(self)
         app.add_middleware(_BearerAuthMiddleware, gateway=self)
         return app
 

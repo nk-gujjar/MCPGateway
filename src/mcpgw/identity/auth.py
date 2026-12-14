@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 from mcpgw.identity.models import IdentityRecord, RunContext
+from mcpgw.identity.oauth import OAuthVerifier
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _API_KEY_PREFIX = "mcpgw_"
@@ -72,9 +73,15 @@ def parse_api_key_token(token: str) -> tuple[str, str] | None:
 class Authenticator:
     """Resolves caller identities for stdio and HTTP transports."""
 
-    def __init__(self, identities: Sequence[Any]) -> None:
+    def __init__(
+        self,
+        identities: Sequence[Any],
+        *,
+        oauth: OAuthVerifier | None = None,
+    ) -> None:
         self._api_keys: dict[str, IdentityRecord] = {}
         self._stdio_identity: IdentityRecord | None = None
+        self._oauth = oauth
 
         for entry in identities:
             auth = entry.auth
@@ -99,8 +106,13 @@ class Authenticator:
 
     @property
     def has_api_keys(self) -> bool:
-        """Return True if at least one API key identity is configured."""
-        return bool(self._api_keys)
+        """Return True if at least one API key or OAuth verifier is configured."""
+        return bool(self._api_keys) or self._oauth is not None
+
+    @property
+    def has_oauth(self) -> bool:
+        """Return True if OAuth 2.1 JWT verification is enabled."""
+        return self._oauth is not None
 
     @property
     def has_stdio_identity(self) -> bool:
@@ -134,6 +146,22 @@ class Authenticator:
         if not hmac.compare_digest(computed_hex, record.key_hash_hex):
             return None
         return record
+
+    async def authenticate_bearer_async(
+        self,
+        authorization_header: str | None,
+    ) -> IdentityRecord | None:
+        """Authenticate either an ``mcpgw_<id>_<secret>`` API key or an OAuth 2.1 JWT."""
+        sync_hit = self.authenticate_bearer(authorization_header)
+        if sync_hit is not None:
+            return sync_hit
+        if self._oauth is None or not authorization_header:
+            return None
+        parts = authorization_header.strip().split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None
+        token = parts[1].strip()
+        return await self._oauth.authenticate_jwt(token)
 
 
 def build_run_context(

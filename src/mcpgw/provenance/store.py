@@ -113,8 +113,9 @@ class RunStore:
         ttl_s: float | None = None,
         now: float | None = None,
         increment_call: bool = True,
-    ) -> tuple[str, Literal["medium", "weak"]]:
-        """Resolve client-supplied (medium) or derived idle-window (weak) run ID."""
+        forced_binding: Literal["strong", "medium", "weak", "none"] | None = None,
+    ) -> tuple[str, Literal["strong", "medium", "weak"]]:
+        """Resolve strong, client-supplied (medium), or idle-window (weak) run ID."""
         now_s = time.time() if now is None else now
         now_iso = _iso_from_epoch(now_s)
         window = self.idle_window_s if idle_window_s is None else idle_window_s
@@ -140,8 +141,11 @@ class RunStore:
                     else:
                         scoped_id = clean_id
 
+                    binding_val: Literal["strong", "medium"] = (
+                        "strong" if forced_binding == "strong" else "medium"
+                    )
                     existing_scoped = cur.execute(
-                        "SELECT call_count FROM runs WHERE run_id = ?",
+                        "SELECT binding, call_count FROM runs WHERE run_id = ?",
                         (scoped_id,),
                     ).fetchone()
                     if existing_scoped is None:
@@ -149,18 +153,30 @@ class RunStore:
                             """
                             INSERT INTO runs (
                               run_id, identity, binding, started_at, last_seen, call_count
-                            ) VALUES (?, ?, 'medium', ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?)
                             """,
-                            (scoped_id, identity, now_iso, now_iso, 1 if increment_call else 0),
+                            (
+                                scoped_id,
+                                identity,
+                                binding_val,
+                                now_iso,
+                                now_iso,
+                                1 if increment_call else 0,
+                            ),
                         )
                     else:
-                        next_calls = int(existing_scoped[0]) + (1 if increment_call else 0)
+                        prev_b = str(existing_scoped[0])
+                        next_b = (
+                            "strong" if binding_val == "strong" or prev_b == "strong" else prev_b
+                        )
+                        next_calls = int(existing_scoped[1]) + (1 if increment_call else 0)
                         cur.execute(
-                            "UPDATE runs SET last_seen = ?, call_count = ? WHERE run_id = ?",
-                            (now_iso, next_calls, scoped_id),
+                            "UPDATE runs SET last_seen = ?, call_count = ?, binding = ? "
+                            "WHERE run_id = ?",
+                            (now_iso, next_calls, next_b, scoped_id),
                         )
                     self._conn.commit()
-                    return scoped_id, "medium"
+                    return scoped_id, binding_val
 
             row = cur.execute(
                 """
@@ -208,7 +224,8 @@ class RunStore:
         ttl_s: float | None = None,
         now: float | None = None,
         increment_call: bool = True,
-    ) -> tuple[str, Literal["medium", "weak"]]:
+        forced_binding: Literal["strong", "medium", "weak", "none"] | None = None,
+    ) -> tuple[str, Literal["strong", "medium", "weak"]]:
         """Async wrapper around :meth:`resolve_run_sync`."""
         async with self._lock:
             return self.resolve_run_sync(
@@ -218,6 +235,7 @@ class RunStore:
                 ttl_s=ttl_s,
                 now=now,
                 increment_call=increment_call,
+                forced_binding=forced_binding,
             )
 
     def record_labels_sync(

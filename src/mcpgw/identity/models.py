@@ -1,4 +1,4 @@
-"""Identity and RunContext data models."""
+"""Identity, RunContext, and gateway-issued run-token data models."""
 
 from __future__ import annotations
 
@@ -20,9 +20,19 @@ class RunContext:
 
 @dataclass(frozen=True)
 class IdentityRecord:
-    """Validated identity definition from gateway configuration."""
+    """Validated identity definition from gateway configuration or OAuth token."""
 
     id: str
     groups: frozenset[str]
-    auth_type: Literal["stdio_config", "api_key"]
+    auth_type: Literal["stdio_config", "api_key", "oauth_jwt"]
     key_hash_hex: str | None = None
+
+
+@dataclass(frozen=True)
+class RunTokenClaims:
+    """Verified claims extracted from a gateway-issued run token."""
+
+    run_id: str
+    identity: str
+    exp: int
+    jti: str

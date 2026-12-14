@@ -2,7 +2,7 @@
 
 > **Maintenance Rule:** Keep this file up to date whenever files or directories are added, removed, moved, renamed, or meaningfully changed in purpose (enforced via `AGENTS.md`).
 
-Last updated for **Phase 7** (`0.7.0` reproducible verification benchmark harness, 11 attack scenarios, benign trace recorder/replayer, `MCPSecBench`/`MCP-SafetyBench` adapters, and Markdown/JSON reporting).
+Last updated for **Phase 8 (`v1.0.0`)** (OAuth 2.1 JWTs, strong run tokens, envelope-encrypted credential broker, Postgres/SQLAlchemy & Redis HA storage, read-only Admin UI, Claude Desktop importer, Docker packaging, and security hardening).
 
 ---
 
@@ -31,19 +31,20 @@ MCPGateway/
 ├── docs/                           # Architecture specification & phased build plan
 ├── src/
 │   └── mcpgw/                      # Core gateway Python package (13 subpackages)
-│       ├── admin/                  # Admin REST API & read-only UI (Phase 8)
+│       ├── admin/                  # Read-only REST Admin API & CSP-hardened dashboard
 │       ├── approvals/              # Approval store (`call`/`run`/`window`), redaction & Slack webhook
-│       ├── cli/                    # `mcpgw` CLI (`serve`, `validate-config`, `keys`, `policy`, `evidence`, `pins`, `approvals`)
-│       ├── creds/                  # Credential broker & envelope encryption (Phase 8)
+│       ├── cli/                    # `mcpgw` CLI (`serve`, `import`, `creds`, `keys`, `policy`, `evidence`, `pins`, `approvals`, `bench`)
+│       ├── creds/                  # Envelope-encrypted credential broker (`EnvAesGcmKms` & `CredentialStore`)
 │       ├── edge/                   # `Upstream`, `StdioUpstream`, `HttpUpstream`, `CircuitBreaker`, `GatewayServer`
 │       ├── evidence/               # Canonical JSON, SHA-256 chain, Ed25519 checkpoints & `EvidenceStore`
-│       ├── identity/               # `RunContext`, API keys & Bearer/stdio `Authenticator`
+│       ├── identity/               # `RunContext`, API keys, OAuth 2.1 `OAuthVerifier` & run tokens
 │       ├── inspect/                # Pure definition, argument, and result inspectors
 │       ├── obs/                    # OpenTelemetry traces/metrics, Langfuse exporter & secret scrubbing
 │       ├── pins/                   # Tool definition canonicalization, diff & SQLite `PinStore`
 │       ├── policy/                 # Pure fast/deep engines, rate limiter & YAML loader (`mypy` strict)
 │       ├── provenance/             # Run-scoped labels, shingles, flow checks & `RunStore` (`mypy` strict)
-│       └── registry/               # YAML config loader, namespacing, and `UpstreamRegistry`
+│       ├── registry/               # YAML config loader, namespacing, and `UpstreamRegistry`
+│       └── storage/                # Multi-replica Postgres/SQLAlchemy & Redis stores + `open_gateway_stores`
 ├── testfleet/                      # Test MCP server fleet (benign + adversarial)
 │   ├── adversarial/                # 7 custom Python adversarial MCP servers
 │   ├── benign/                     # Launcher for 7 pinned official MCP servers
@@ -56,12 +57,15 @@ MCPGateway/
 │   ├── integration/                # Subprocess MCP client <-> fleet/gateway tests
 │   ├── perf/                       # Performance & corpus accuracy tests
 │   └── unit/                       # Pure unit, Hypothesis property & fuzz tests
+├── .dockerignore                   # Docker build context exclusions
 ├── AGENTS.md                       # Workspace rule to keep FILE_STRUCTURE.md updated
 ├── CHANGELOG.md                    # Phase-by-phase changelog
 ├── DECISIONS.md                    # Design choices, pinned versions, SDK notes & deviations
+├── Dockerfile                      # Non-root production container image with `/healthz` healthcheck
 ├── FILE_STRUCTURE.md               # This file
 ├── Makefile                        # Developer task shortcuts (test, lint, typecheck, bench*)
 ├── README.md                       # Repository overview, scope notes & usage
+├── docker-compose.yml              # Team HA stack (Postgres + Redis + mcpgw HTTP gateway)
 ├── pyproject.toml                  # Project metadata, dependencies, ruff, mypy & pytest config
 └── uv.lock                         # Locked Python dependency graph
 ```
@@ -83,7 +87,10 @@ MCPGateway/
 | `FILE_STRUCTURE.md` | Complete directory and file reference for the repository. | Updated whenever files are added, moved, or changed. |
 | `Makefile` | Common developer commands (`test`, `test-cov`, `test-fast`, `test-network`, `lint`, `typecheck`, `fleet-up`, `bench`, `bench-p1`..`bench-p6`). | Wraps `uv run` and `./testfleet/make_repo.sh`. |
 | `README.md` | Project summary, v1 scope notes, prerequisites, CLI usage (`serve`, `validate-config`, `keys`, `policy`, `evidence`, `pins`, `approvals`), and directory overview. | Entrypoint documentation for developers. |
-| `pyproject.toml` | Package config (`mcpgw`), dependencies (`mcp==2.3.0`, `pydantic>=2.0`, `httpx`, `pyyaml`, `anyio`, `cryptography`, `opentelemetry-sdk`), dev dependencies, `mcpgw` script entrypoint, `ruff` (line length 100), `mypy` (`strict = true` on `mcpgw.policy` and `mcpgw.provenance`), `pytest`, and `coverage` (`fail_under = 85`). | Build backend: `hatchling`. |
+| `Dockerfile` | Multi-stage/non-root (`USER mcpgw`) production image running `mcpgw serve --transport http` with `/healthz` `HEALTHCHECK`. | Phase 8 container distribution. |
+| `docker-compose.yml` | Team HA stack bundling `postgres:16-alpine`, `redis:7-alpine`, and `mcpgw` gateway with healthchecks. | Phase 8 multi-replica / team setup. |
+| `.dockerignore` | Excludes `.venv/`, tests, `.env`, secrets, DBs, and caches from Docker build contexts. | Keeps image clean and secret-free. |
+| `pyproject.toml` | Package config (`mcpgw`), dependencies (`mcp==2.3.0`, `pydantic>=2.0`, `httpx`, `pyyaml`, `anyio`, `cryptography`, `opentelemetry-sdk`, `PyJWT`, `sqlalchemy`, `psycopg`, `redis`), dev dependencies, `mcpgw` script entrypoint, `ruff`, `mypy`, `pytest`, and `coverage` (`fail_under = 85`). | Build backend: `hatchling`. |
 | `uv.lock` | Reproducible dependency lockfile generated by `uv`. | Used with `uv sync --locked` in CI. |
 
 ---
@@ -95,6 +102,8 @@ MCPGateway/
 | `docs/README.md` | Index of the 9-phase build pack, universal engineering rules, test layers, and items to verify during implementation. |
 | `docs/ARCHITECTURE.md` | Concise v1 architecture: components, interfaces (`Upstream`, `RunContext`, `Operation`, `Decision`), SQLite schema, YAML config schemas, reason codes, provenance model, threat model, deployment topologies, and Claude Desktop integration. |
 | `docs/KNOWN_BYPASSES.md` | Published deterministic provenance and inspection limits (`KB-01` paraphrased exfiltration, `KB-02` split-call fragmentation, `KB-03` weak binding ambiguity). |
+| `docs/QUICKSTART.md` | Setup guide covering `import claude-desktop`, AES-GCM `creds`, OAuth 2.1 HTTP mode, and `docker-compose` HA deployment. |
+| `docs/THREAT_MODEL.md` | Security architecture, trust boundaries, threats mitigated, deployment assumptions, and links to `KNOWN_BYPASSES.md`. |
 | `docs/Verifiable MCP Gateway Architecture Specification.md` | Extended full-length architecture specification and 9-phase build/test plan (includes Phases 3–8). |
 | `docs/PHASE-0-scaffold-and-test-fleet.md` | Phase 0 spec: tooling, 7 benign servers, 7 adversarial servers, harness, baseline benchmark, `P0-01`..`P0-11`, `v0.0` gate. |
 | `docs/PHASE-1-passthrough-aggregation.md` | Phase 1 spec: pass-through aggregation (`Upstream`, registry, namespacing, routing, `serve`, `validate-config`, `P1-U-01`..`P1-P-01`, `v0.1` gate). |
@@ -109,14 +118,17 @@ MCPGateway/
 | `src/mcpgw/__init__.py` | Package root exposing `__version__ = "0.0.1"`. |
 | `src/mcpgw/cli/__init__.py` | CLI package exports (`build_parser`, `main`). |
 | `src/mcpgw/cli/__main__.py` | Module entrypoint enabling `python -m mcpgw.cli`. |
-| `src/mcpgw/cli/app.py` | CLI (`serve`, `validate-config`, `keys init|new-apikey`, `policy check`, `evidence verify|tail|export`, `pins list|diff|approve|reject`, `approvals list|approve|deny`, `bench run|record|replay`) with stderr-only logging and admin evidence logging. |
+| `src/mcpgw/cli/app.py` | CLI (`serve`, `validate-config`, `import claude-desktop`, `creds set|list|rotate-kek`, `keys init|new-apikey`, `policy check`, `evidence verify|tail|export`, `pins list|diff|approve|reject`, `approvals list|approve|deny`, `bench run|record|replay`) with stderr-only logging and admin evidence logging. |
+| `src/mcpgw/cli/importer.py` | Non-destructive `claude_desktop_config.json` discovery, `gateway.yaml` + starter `policy.yaml` generator, confirmation guard, and `.bak.*` backup writer. |
 | `src/mcpgw/registry/__init__.py` | Exports config models, namespacing helpers, and `UpstreamRegistry`. |
-| `src/mcpgw/registry/config.py` | Pydantic v2 `ServerConfig`, `GatewayConfig`, `ListenConfig`, `PinsConfig`, `RunsConfig`, `InspectionConfig`, `FailureModesConfig`, `ApprovalsConfig`, `ResilienceConfig`, `EvidenceConfig`, `ObservabilityConfig`, `StorageConfig`, identity models, `ConfigError`, and `load_config(path)`. |
+| `src/mcpgw/registry/config.py` | Pydantic v2 config models (`ServerConfig`, `GatewayConfig`, `OAuthConfig`, `ControlConfig`, `CredentialsConfig`, `StorageConfig`, `RedisConfig`, etc.), `ConfigError`, and `load_config(path)`. |
 | `src/mcpgw/registry/namespacing.py` | Pure `expose_name(alias, tool)` (<=64 chars with SHA-1 suffix), `ToolCatalog`, `build_catalog`, and `DuplicateExposedNameError`. |
 | `src/mcpgw/registry/registry.py` | `UpstreamRegistry` managing upstream startup, `refresh()`, `poll_health()` removal/restoration on recovery, retained route map for `error.upstream_unavailable`, and `tools/list_changed` forwarding. |
-| `src/mcpgw/identity/__init__.py` | Exports `RunContext`, `IdentityRecord`, `Authenticator`, and key helpers. |
-| `src/mcpgw/identity/models.py` | Frozen dataclasses `RunContext` and `IdentityRecord`. |
-| `src/mcpgw/identity/auth.py` | `mcpgw_<id>_<secret>` API-key generation, SHA-256 constant-time verification (`Authenticator`), stdio identity resolution, and `build_run_context`. |
+| `src/mcpgw/identity/__init__.py` | Exports `RunContext`, `IdentityRecord`, `RunTokenClaims`, `Authenticator`, `OAuthVerifier`, and API/run-token helpers. |
+| `src/mcpgw/identity/models.py` | Frozen dataclasses `RunContext`, `IdentityRecord`, and `RunTokenClaims`. |
+| `src/mcpgw/identity/auth.py` | `mcpgw_<id>_<secret>` API-key generation, SHA-256 constant-time verification + async OAuth delegation (`Authenticator`), stdio identity resolution, and `build_run_context`. |
+| `src/mcpgw/identity/oauth.py` | OAuth 2.1 JWT resource-server validator (`OAuthVerifier`) with strict `alg` allowlist (`RS256`/`ES256`/`EdDSA`), required claim enforcement, and static/URL JWKS caching. |
+| `src/mcpgw/identity/tokens.py` | Gateway HMAC-SHA256 run-token issuer & verifier (`issue_run_token`, `verify_run_token`, `resolve_run_token_secret`) establishing `strong` identity-bound runs. |
 | `src/mcpgw/policy/__init__.py` | Exports pure fast-path engine, models, rate limiter, and YAML loader (`mypy` strict). |
 | `src/mcpgw/policy/models.py` | Immutable dataclasses (`Operation`, `Decision`, `Bucket`, `Counters`, `PolicyMatch`, `PolicyWhen`, `PolicyRule`, `LabelRule`, `LimitRule`, `Policy`). |
 | `src/mcpgw/policy/ratelimit.py` | Pure token-bucket rate limiter `bucket_take(state, now, rate_per_s, burst)`. |
@@ -137,8 +149,11 @@ MCPGateway/
 | `src/mcpgw/edge/__init__.py` | Exports `GatewayServer`, `CircuitBreaker`, `CircuitState`, `Upstream`, `StdioUpstream`, `HttpUpstream`, `Health`, `create_upstream`, and typed upstream errors. |
 | `src/mcpgw/edge/errors.py` | Typed upstream errors: `UpstreamError`, `UpstreamTimeout`, and `UpstreamUnavailable`. |
 | `src/mcpgw/edge/resilience.py` | Per-upstream `CircuitBreaker` (`closed`, `open`, `half_open` single-probe state machine). |
-| `src/mcpgw/edge/upstream.py` | `Upstream` protocol, `StdioUpstream`, `HttpUpstream`, `_meta` forwarding, stderr pipe logging, and supervised restart backoff. |
-| `src/mcpgw/edge/gateway.py` | `GatewayServer` (`0.6.0`: auth, run binding, pins, fast/deep policy, budgets/loops, approvals & webhook, circuit breaker & idempotent retries, health polling, failure modes, Ed25519 checkpoints, OTel/Langfuse observability, evidence logging). |
+| `src/mcpgw/edge/upstream.py` | `Upstream` protocol, `StdioUpstream` (gateway secret stripping), `HttpUpstream` (inbound auth header strip + brokered `credential_ref` injection), `_meta` forwarding, and restart backoff. |
+| `src/mcpgw/edge/gateway.py` | `GatewayServer` (`1.0.0`: OAuth/API-key auth, strong run-token binding, encrypted credential broker, shared Postgres/Redis stores, `/healthz`, `/control/run-tokens`, `/admin/*`, pins, fast/deep policy, approvals, resilience, Ed25519 checkpoints, OTel/Langfuse). |
+| `src/mcpgw/storage/__init__.py` | Exports SQLAlchemy multi-replica stores, Redis stores, and `open_gateway_stores` factory. |
+| `src/mcpgw/storage/sqlalchemy_stores.py` | Postgres/SQLite SQLAlchemy implementations of `EvidenceStore` (`pg_advisory_xact_lock(70671001)`), `PinStore`, `ApprovalStore`, and `RunStore`. |
+| `src/mcpgw/storage/redis_stores.py` | Shared `RedisRunStore`, `RedisCounterStore`, and thread-safe `InMemoryRedis` test double for cross-replica run/budget state. |
 | `src/mcpgw/provenance/__init__.py` | Exports pure provenance normalization, fingerprinting, flow checks, and `RunStore` (`mypy` `strict = true`). |
 | `src/mcpgw/provenance/models.py` | Frozen dataclasses (`FingerprintSet`, `FlowResult`, `RunProvenance`, `DeepFacts`) and shingle/budget constants. |
 | `src/mcpgw/provenance/normalize.py` | Pure NFKC/zero-width/lowercase normalization, deterministic argument flattening, and bounded percent/base64 decoding. |
@@ -153,8 +168,12 @@ MCPGateway/
 | `src/mcpgw/obs/sanitize.py` | Credential/canary/raw-payload telemetry scrubber (`scrub_telemetry_text`, `sanitize_telemetry_value`, `sanitize_attributes`). |
 | `src/mcpgw/obs/telemetry.py` | `TelemetryManager` owning isolated OTel `TracerProvider` & `MeterProvider` (`mcpgw.tools.call`, `mcpgw.policy`, `mcpgw.inspect`, `mcpgw.upstream`, latency/decision/error/inspector/approval-wait metrics). |
 | `src/mcpgw/obs/langfuse.py` | Ordered async batched OTLP `LangfuseExporter` posting `run_id`-correlated spans to `/api/public/otel/v1/traces`. |
-| `src/mcpgw/creds/__init__.py` | Placeholder for credential broker and AES-GCM envelope encryption (Phase 8). |
-| `src/mcpgw/admin/__init__.py` | Placeholder for REST admin API and read-only dashboard (Phase 8). |
+| `src/mcpgw/creds/__init__.py` | Exports envelope encryption (`KmsProvider`, `EnvAesGcmKms`, `envelope_encrypt`, `envelope_decrypt`) and `CredentialStore`. |
+| `src/mcpgw/creds/crypto.py` | AES-256-GCM DEK/KEK envelope encryption primitives and pluggable `EnvAesGcmKms` provider. |
+| `src/mcpgw/creds/store.py` | SQLAlchemy `credentials` table store supporting encrypted `static_header` resolution, `rotate_secret`, and `rotate_kek` without restarts. |
+| `src/mcpgw/admin/__init__.py` | Exports `build_admin_routes` and `render_admin_dashboard_html`. |
+| `src/mcpgw/admin/api.py` | Starlette endpoints for `/healthz`, `/control/run-tokens`, `/admin/`, and admin-gated `/admin/api/{overview,decisions,pins,approvals,health}`. |
+| `src/mcpgw/admin/dashboard.py` | Read-only security dashboard HTML/CSS/JS using strict DOM construction (`createElement`/`textContent`, zero `innerHTML`) and per-request CSP nonces. |
 
 ---
 
@@ -211,6 +230,7 @@ MCPGateway/
 | `tests/unit/test_phase5_approvals_resilience.py` | Phase 5 unit tests for approval scopes/consumption/denial/expiry, Slack webhook retries & redaction, budget/loop boundaries, circuit breaker states, idempotent retries, and failure modes. |
 | `tests/unit/test_phase6_evidence_obs.py` | Phase 6 unit tests for `mcpgw keys init`, sign/verify roundtrip, full tamper matrix, key rotation, schema migration, deterministic JSONL export, OTel/Langfuse correlation, and telemetry hygiene scrubbing. |
 | `tests/unit/test_phase7_bench.py` | Phase 7 unit tests for stub gateways (pass-through vs deny-all), baseline `off`-mode scenario validity checks, seed determinism, metrics calculation, Markdown report golden format, secret-scrubbing recorder/replayer, and public adapters. |
+| `tests/unit/test_phase8_security_and_storage.py` | Phase 8 unit & security tests: OAuth JWT matrix, JWKS refresh, run tokens, AES-GCM credential broker & CLI rotation, concurrent SQLAlchemy/Redis stores, Claude Desktop importer, Admin API auth/CSP/XSS, and JSON-RPC fuzzing. |
 | `tests/integration/__init__.py` | Package marker for integration tests. |
 | `tests/integration/test_benign_fleet.py` | Parametrized `P0-01` tests for all 7 benign servers. |
 | `tests/integration/test_phase1_gateway.py` | Phase 1 integration tests (`P1-I-01`..`P1-I-09` + HTTP upstream) on stdio and HTTP. |
@@ -219,6 +239,7 @@ MCPGateway/
 | `tests/integration/test_phase4_provenance_gateway.py` | Phase 4 integration tests for isolated `mcpgw/run_id` runs (`medium` binding) and 22 benign workflow traces with zero blocks. |
 | `tests/integration/test_phase5_approvals_chaos.py` | Phase 5 end-to-end tests: ask/webhook/CLI approve/consume retry, `flaky` circuit breaker & health removal/recovery, and 200-call concurrent chaos test with 20% failure rate. |
 | `tests/integration/test_phase6_crash_and_obs.py` | Phase 6 integration tests: `SIGKILL` WAL crash safety + chain recovery and end-to-end signed checkpoints + loopback Langfuse HTTP correlation. |
+| `tests/integration/test_phase8_team_mode.py` | Phase 8 E2E tests: zero client token passthrough over live HTTP `EchoAuth` + OAuth + strong run-token binding + hot secret rotation, two-replica HA Redis+SQLAlchemy provenance/budget/evidence chain, importer -> live server, and Docker/secret hygiene checks. |
 | `tests/adversarial/__init__.py` | Package marker for adversarial tests. |
 | `tests/adversarial/test_adversarial_fleet.py` | Phase 0 adversarial fleet tests (`P0-02`..`P0-08` + HTTP). |
 | `tests/adversarial/test_phase2_adversarial.py` | Phase 2 adversarial tests (`P2-A-01`..`P2-A-03`). |

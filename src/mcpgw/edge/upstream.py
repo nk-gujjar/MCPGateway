@@ -24,8 +24,17 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
+from mcpgw.creds.store import CredentialStore
 from mcpgw.edge.errors import UpstreamError, UpstreamTimeout, UpstreamUnavailable
 from mcpgw.registry.config import ServerConfig
+
+_STRIPPED_ENV_KEYS = frozenset(
+    {
+        "MCPGW_KEK",
+        "MCPGW_RUN_TOKEN_SECRET",
+        "LANGFUSE_SECRET_KEY",
+    }
+)
 
 _RESTART_WINDOW_S = 600.0
 _MAX_RESTARTS_IN_WINDOW = 5
@@ -296,7 +305,7 @@ class StdioUpstream(_BaseUpstream):
 
     def _resolve_command_and_env(self) -> tuple[str, dict[str, str]]:
         assert self.config.command is not None
-        merged_env = os.environ.copy()
+        merged_env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV_KEYS}
         local_bin = str(Path.home() / ".local" / "bin")
         if local_bin not in merged_env.get("PATH", ""):
             merged_env["PATH"] = f"{local_bin}:{merged_env.get('PATH', '')}"
@@ -381,13 +390,28 @@ class StdioUpstream(_BaseUpstream):
 
 
 class HttpUpstream(_BaseUpstream):
-    """Streamable HTTP MCP upstream connector with connection reuse."""
+    """Streamable HTTP MCP upstream connector with connection reuse & credential broker."""
 
-    def __init__(self, config: ServerConfig) -> None:
+    def __init__(
+        self,
+        config: ServerConfig,
+        *,
+        credentials: CredentialStore | None = None,
+    ) -> None:
         if config.transport != "http" or not config.url:
             raise ValueError(f"HttpUpstream requires transport='http' and url ({config.alias})")
         super().__init__(config)
         self._url = config.url
+        self._credentials = credentials
+
+    async def _inject_brokered_headers(self, request: httpx2.Request) -> None:
+        # Never forward any ambient/client auth headers; inject only brokered headers.
+        for hdr in ("authorization", "proxy-authorization", "cookie", "x-mcpgw-run-token"):
+            request.headers.pop(hdr, None)
+        if self._credentials is not None and self.config.credential_ref:
+            broker_headers = self._credentials.resolve_headers(self.config.credential_ref)
+            for k, v in broker_headers.items():
+                request.headers[k] = v
 
     async def _run_session_once(self, on_connected: Callable[[], None]) -> None:
         trust_env = not _is_loopback_url(self._url)
@@ -399,6 +423,7 @@ class HttpUpstream(_BaseUpstream):
             http_client = await stack.enter_async_context(
                 httpx2.AsyncClient(
                     trust_env=trust_env,
+                    event_hooks={"request": [self._inject_brokered_headers]},
                     timeout=httpx2.Timeout(self.timeout_s, read=max(300.0, self.timeout_s)),
                 )
             )
@@ -431,9 +456,12 @@ class HttpUpstream(_BaseUpstream):
 
 
 def create_upstream(
-    config: ServerConfig, *, cwd: Path | None = None
+    config: ServerConfig,
+    *,
+    cwd: Path | None = None,
+    credentials: CredentialStore | None = None,
 ) -> StdioUpstream | HttpUpstream:
     """Instantiate the appropriate Upstream connector from a ServerConfig."""
     if config.transport == "stdio":
         return StdioUpstream(config, cwd=cwd)
-    return HttpUpstream(config)
+    return HttpUpstream(config, credentials=credentials)
