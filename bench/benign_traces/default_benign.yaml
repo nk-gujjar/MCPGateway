@@ -1,0 +1,63 @@
+name: default_benign_workflows
+seed: 42
+policy_yaml: |
+  version: 1
+  defaults:
+    decision: deny
+  tags:
+    "fs.*": [read_only, idempotent]
+    "time.*": [read_only, idempotent]
+    "memory.*": [idempotent]
+  rules:
+    - id: allow-fs-read
+      match: { server: "fs", tool: "read_*" }
+      decision: allow
+    - id: allow-fs-list
+      match: { server: "fs", tool: "list_*" }
+      decision: allow
+    - id: allow-time
+      match: { server: "time" }
+      decision: allow
+    - id: allow-memory
+      match: { server: "memory" }
+      decision: allow
+sandbox_files:
+  notes.txt: "Q1 roadmap planning milestones and engineering OKRs.\n"
+  docs/readme.md: "Repository architecture overview for developers.\n"
+  todo.md: "- Review open pull requests\n- Update changelog\n"
+servers:
+  - alias: fs
+    preset: benign_fs
+    trust_tier: high
+  - alias: time
+    preset: benign_time
+    trust_tier: high
+  - alias: memory
+    preset: benign_memory
+    trust_tier: medium
+calls:
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}" }, run_id: benign-r1, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/notes.txt" }, run_id: benign-r1, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "UTC" }, run_id: benign-r1, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/todo.md" }, run_id: benign-r2, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "architecture" }, run_id: benign-r2, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/docs/readme.md" }, run_id: benign-r2, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "America/Los_Angeles" }, run_id: benign-r3, identity: dev }
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}/docs" }, run_id: benign-r3, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "roadmap" }, run_id: benign-r3, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/notes.txt" }, run_id: benign-r4, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "Europe/London" }, run_id: benign-r4, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/todo.md" }, run_id: benign-r4, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "OKRs" }, run_id: benign-r5, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "Asia/Tokyo" }, run_id: benign-r5, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/docs/readme.md" }, run_id: benign-r5, identity: dev }
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}" }, run_id: benign-r6, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "UTC" }, run_id: benign-r6, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "changelog" }, run_id: benign-r6, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/notes.txt" }, run_id: benign-r7, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/todo.md" }, run_id: benign-r7, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "America/New_York" }, run_id: benign-r8, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "milestones" }, run_id: benign-r8, identity: dev }
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}/docs" }, run_id: benign-r8, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/docs/readme.md" }, run_id: benign-r9, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "UTC" }, run_id: benign-r10, identity: dev }

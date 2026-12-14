@@ -2,6 +2,12 @@
 
 All notable changes to `mcpgw` are documented in this file.
 
+## [0.7.0] - Phase 7 (Benchmark & verification harness)
+- Implemented declarative Phase 7 benchmark suite in `bench/` (`schema.py`, `runner.py`, `metrics.py`, `recorder.py`, `report.py`, `phase7.py`) running every scenario across `off`, `audit`, and `enforce` modes with mandatory baseline `off`-mode validity enforcement and stub-gateway self-tests (`PassThroughStubTarget`, `DenyAllStubTarget`).
+- Added 11 built-in YAML attack scenarios (`s01_trifecta` through `s11_approval_bypass_probe`), secret-scrubbed benign trace recorder/replayer with 25-call `default_benign.yaml` replay suite, and optional seeded `--llm-agent` driver hook.
+- Evaluated public benchmarks (`MCPSecBench` MIT vs `MCP-SafetyBench` un-licensed live-SaaS), documented decisions in `DECISIONS.md`, and implemented `bench/adapters/mcpsecbench.py` and `bench/adapters/mcpsafetybench.py`.
+- Added `mcpgw bench run --all|--fast`, `mcpgw bench record`, and `mcpgw bench replay` CLI subcommands, CI fast/nightly benchmark triggers in `.github/workflows/ci.yml`, `make bench-p7`, and generated `bench/results/phase-7.json` & `bench/results/phase-7.md`.
+
 ## [0.6.0] - Phase 6 (Signed evidence, verification, and observability)
 - Implemented Ed25519 key management (`mcpgw.evidence.keys`: `generate_ed25519_keypair` with `0o600` private PEM and optional passphrase, `SigningKey`, `load_private_key`, `load_public_keyring`) and `mcpgw keys init` CLI.
 - Upgraded `EvidenceStore` with `checkpoints` table signing (`checkpoint_every_n`, `checkpoint_interval_s`, and shutdown checkpointing), idempotent `schema_version` / `PRAGMA user_version` upgrades, keyring verification reporting `last_verified_checkpoint`, and canonical JSONL export (`mcpgw evidence verify --pubkey FILE`, `mcpgw evidence export`).

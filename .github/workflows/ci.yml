@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "0 3 * * *"
 
 jobs:
   verify:
@@ -42,3 +44,10 @@ jobs:
 
       - name: Integration and adversarial tests (network skipped)
         run: uv run pytest -m "not network"
+
+      - name: Fast benchmark harness check
+        run: uv run mcpgw bench run --fast --out-json /tmp/ci-phase7.json --out-md /tmp/ci-phase7.md
+
+      - name: Full benchmark suite (nightly)
+        if: github.event_name == 'schedule'
+        run: uv run mcpgw bench run --all --out-json /tmp/nightly-phase7.json --out-md /tmp/nightly-phase7.md

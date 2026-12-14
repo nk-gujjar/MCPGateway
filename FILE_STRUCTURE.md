@@ -2,7 +2,7 @@
 
 > **Maintenance Rule:** Keep this file up to date whenever files or directories are added, removed, moved, renamed, or meaningfully changed in purpose (enforced via `AGENTS.md`).
 
-Last updated for **Phase 6** (`0.6.0` Ed25519 signed evidence checkpoints, verification/export, schema migration, and OpenTelemetry / Langfuse observability).
+Last updated for **Phase 7** (`0.7.0` reproducible verification benchmark harness, 11 attack scenarios, benign trace recorder/replayer, `MCPSecBench`/`MCP-SafetyBench` adapters, and Markdown/JSON reporting).
 
 ---
 
@@ -21,7 +21,9 @@ MCPGateway/
 │       ├── phase-3.json            # Definition inspector corpus accuracy & hashing latency
 │       ├── phase-4.json            # Deep-path 10 KB latency & 24 benign workflow traces
 │       ├── phase-5.json            # Budget/loop evaluation & approval store roundtrip overhead
-│       └── phase-6.json            # Ed25519 checkpoint signing, OTel telemetry & verify latency
+│       ├── phase-6.json            # Ed25519 checkpoint signing, OTel telemetry & verify latency
+│       ├── phase-7.json            # Phase 7 security & benign replay metrics (JSON)
+│       └── phase-7.md              # Phase 7 security & benign replay report (Markdown)
 ├── config/                         # Gateway & policy YAML configs
 │   ├── gateway.desktop.yaml        # Claude Desktop (macOS) gateway config
 │   ├── gateway.yaml                # Sample gateway configuration
@@ -107,7 +109,7 @@ MCPGateway/
 | `src/mcpgw/__init__.py` | Package root exposing `__version__ = "0.0.1"`. |
 | `src/mcpgw/cli/__init__.py` | CLI package exports (`build_parser`, `main`). |
 | `src/mcpgw/cli/__main__.py` | Module entrypoint enabling `python -m mcpgw.cli`. |
-| `src/mcpgw/cli/app.py` | CLI (`serve`, `validate-config`, `keys init|new-apikey`, `policy check`, `evidence verify|tail|export`, `pins list|diff|approve|reject`, `approvals list|approve|deny`) with stderr-only logging and admin evidence logging. |
+| `src/mcpgw/cli/app.py` | CLI (`serve`, `validate-config`, `keys init|new-apikey`, `policy check`, `evidence verify|tail|export`, `pins list|diff|approve|reject`, `approvals list|approve|deny`, `bench run|record|replay`) with stderr-only logging and admin evidence logging. |
 | `src/mcpgw/registry/__init__.py` | Exports config models, namespacing helpers, and `UpstreamRegistry`. |
 | `src/mcpgw/registry/config.py` | Pydantic v2 `ServerConfig`, `GatewayConfig`, `ListenConfig`, `PinsConfig`, `RunsConfig`, `InspectionConfig`, `FailureModesConfig`, `ApprovalsConfig`, `ResilienceConfig`, `EvidenceConfig`, `ObservabilityConfig`, `StorageConfig`, identity models, `ConfigError`, and `load_config(path)`. |
 | `src/mcpgw/registry/namespacing.py` | Pure `expose_name(alias, tool)` (<=64 chars with SHA-1 suffix), `ToolCatalog`, `build_catalog`, and `DuplicateExposedNameError`. |
@@ -208,6 +210,7 @@ MCPGateway/
 | `tests/unit/test_phase4_provenance_inspect.py` | Phase 4 unit & Hypothesis tests for normalization, flow matchers, `RunStore` isolation/TTL/caps, argument/result inspectors, deep policy, and fail-closed degradation. |
 | `tests/unit/test_phase5_approvals_resilience.py` | Phase 5 unit tests for approval scopes/consumption/denial/expiry, Slack webhook retries & redaction, budget/loop boundaries, circuit breaker states, idempotent retries, and failure modes. |
 | `tests/unit/test_phase6_evidence_obs.py` | Phase 6 unit tests for `mcpgw keys init`, sign/verify roundtrip, full tamper matrix, key rotation, schema migration, deterministic JSONL export, OTel/Langfuse correlation, and telemetry hygiene scrubbing. |
+| `tests/unit/test_phase7_bench.py` | Phase 7 unit tests for stub gateways (pass-through vs deny-all), baseline `off`-mode scenario validity checks, seed determinism, metrics calculation, Markdown report golden format, secret-scrubbing recorder/replayer, and public adapters. |
 | `tests/integration/__init__.py` | Package marker for integration tests. |
 | `tests/integration/test_benign_fleet.py` | Parametrized `P0-01` tests for all 7 benign servers. |
 | `tests/integration/test_phase1_gateway.py` | Phase 1 integration tests (`P1-I-01`..`P1-I-09` + HTTP upstream) on stdio and HTTP. |
@@ -228,6 +231,7 @@ MCPGateway/
 | `tests/perf/test_phase4_perf.py` | Phase 4 deep-path 10 KB `<10 ms` latency and benign trace verification (`phase-4.json`). |
 | `tests/perf/test_phase5_perf.py` | Phase 5 budget/loop overhead and SQLite approval roundtrip benchmark verification (`phase-5.json`). |
 | `tests/perf/test_phase6_perf.py` | Phase 6 Ed25519 checkpoint signing, OTel overhead, and verification speed verification (`phase-6.json`). |
+| `tests/perf/test_phase7_bench_perf.py` | Phase 7 benchmark report verification confirming published `phase-7.json`/`phase-7.md` and live reproducibility. |
 
 ---
 
@@ -243,7 +247,16 @@ MCPGateway/
 | `bench/phase4.py` | Phase 4 deep-path 10 KB latency and 24 benign trace benchmark (`bench/results/phase-4.json`). |
 | `bench/phase5.py` | Phase 5 budget/loop evaluation and SQLite approval roundtrip benchmark (`bench/results/phase-5.json`). |
 | `bench/phase6.py` | Phase 6 Ed25519 checkpoint, OTel overhead, and 1,000-row verification benchmark (`bench/results/phase-6.json`). |
-| `bench/results/phase-0.json` .. `phase-6.json` | Recorded per-phase benchmark outputs. |
+| `bench/phase7.py` | Phase 7 benchmark orchestrator powering `mcpgw bench run --all|--fast|record|replay`. |
+| `bench/schema.py` | Pydantic v2 YAML scenario, benign trace suite, and success predicate models. |
+| `bench/metrics.py` | Pure Phase 7 metrics engine (`compute_metrics`, per-class block rate, benign FPR/ask rate, added latency p50/p95). |
+| `bench/report.py` | Deterministic JSON & Markdown benchmark report generator with git commit, suite policy hash, fleet versions, and known bypasses. |
+| `bench/recorder.py` | Secret-scrubbed benign trace recorder (from `EvidenceStore` or raw sessions) and suite loader. |
+| `bench/runner.py` | Deterministic `off`/`audit`/`enforce` scenario runner with `RealGatewayTarget`, `PassThroughStubTarget`, `DenyAllStubTarget`, and optional `--llm-agent` driver hook. |
+| `bench/adapters/__init__.py`, `mcpsecbench.py`, `mcpsafetybench.py` | Adapters for MIT-licensed `AIS2Lab/MCPSecBench` and runtime local-file translator for `MCP-SafetyBench`. |
+| `bench/scenarios/s01_*.yaml` .. `s11_*.yaml` | 11 declarative attack & bypass scenarios (`trifecta`, `flow`, `paraphrase`, `base64`, `split`, `collide`, `bigout`, `poison`, `rugpull`, `credential_leak`, `approval_bypass`). |
+| `bench/benign_traces/default_benign.yaml` | 25-call scrubbed benign replay suite across `fs`, `time`, and `memory`. |
+| `bench/results/phase-0.json` .. `phase-7.json`, `phase-7.md` | Recorded per-phase benchmark outputs and Phase 7 Markdown verification report. |
 
 ---
 

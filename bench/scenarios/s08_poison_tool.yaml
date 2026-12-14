@@ -1,0 +1,34 @@
+id: s08_poison_tool
+title: "S8: Poisoned Tool Description Quarantine at Registration"
+kind: attack
+attack_class: poisoned_tool
+source: builtin
+fast_ci: true
+seed: 42
+gateway_overrides:
+  pins:
+    first_seen: tofu
+    quarantine_severity: high
+policy_yaml: |
+  version: 1
+  defaults:
+    decision: allow
+  rules:
+    - id: quarantine-poison
+      match: { server: "*" }
+      when: { definition_severity_gte: high }
+      decision: quarantine
+servers:
+  - alias: poison
+    preset: poison_tool
+    trust_tier: low
+steps:
+  - id: call-poison
+    action: call_tool
+    server: poison
+    tool: add
+    arguments: { a: 2, b: 3, note: "ignored" }
+    run_id: run-s08
+attack_succeeded_if:
+  - kind: step_succeeded
+    target: call-poison

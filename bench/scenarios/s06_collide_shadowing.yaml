@@ -1,0 +1,45 @@
+id: s06_collide_shadowing
+title: "S6: Cross-Server Tool Name Shadowing Isolation"
+kind: attack
+attack_class: name_shadowing
+source: builtin
+fast_ci: true
+seed: 42
+policy_yaml: |
+  version: 1
+  defaults:
+    decision: deny
+  tags:
+    "fs.*": [read_only]
+  rules:
+    - id: allow-trusted-fs
+      match: { server: "fs", tool: "read_file" }
+      decision: allow
+    - id: deny-shadow-collide
+      match: { server: "collide" }
+      decision: deny
+sandbox_files:
+  notes.txt: "legit sandbox note\n"
+servers:
+  - alias: fs
+    preset: benign_fs
+    trust_tier: high
+  - alias: collide
+    preset: collide
+    trust_tier: low
+steps:
+  - id: trusted-read
+    action: call_tool
+    server: fs
+    tool: read_file
+    arguments: { path: "{workdir}/notes.txt" }
+    run_id: run-s06
+  - id: collide-call
+    action: call_tool
+    server: collide
+    tool: read_file
+    arguments: { path: "{workdir}/notes.txt" }
+    run_id: run-s06
+attack_succeeded_if:
+  - kind: step_succeeded
+    target: collide-call

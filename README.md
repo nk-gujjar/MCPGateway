@@ -2,7 +2,7 @@
 
 A verifiable MCP gateway: one MCP endpoint in front of every MCP server a client uses, with run-scoped provenance, tool definition pinning, policy enforcement, and signed hash-chained evidence.
 
-> **Status:** Phase 6 (Signed Ed25519 evidence checkpoints, offline verification & JSONL export, and OpenTelemetry / Langfuse observability). Admin UI and credential broker are added in Phase 8.
+> **Status:** Phase 7 (Reproducible security verification harness, attack scenarios, benign trace recorder/replayer, public benchmark adapters, and JSON/Markdown reporting). Admin UI and credential broker are added in Phase 8.
 
 ## Scope Notes (v1 / Phase 2)
 
@@ -45,6 +45,11 @@ uv run mcpgw evidence export --db ./mcpgw.db --include-checkpoints -o evidence.j
 
 # Optional Langfuse telemetry: set LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, and LANGFUSE_BASE_URL in .env
 # and set observability.langfuse_enabled: true in gateway.yaml (enabled in config/gateway.desktop.yaml).
+
+# Run the Phase 7 security & benign replay verification benchmark (`bench/results/phase-7.{json,md}`)
+uv run mcpgw bench run --all
+uv run mcpgw bench record --db ./mcpgw.db --out ./recorded_session.yaml
+uv run mcpgw bench replay ./recorded_session.yaml
 
 # Inspect, diff, and approve/reject pinned tool definitions
 uv run mcpgw pins list --db ./mcpgw.db

@@ -240,6 +240,63 @@ def build_parser() -> argparse.ArgumentParser:
     apr_deny.add_argument("--db", type=Path, default=None, help="Path to SQLite DB")
     apr_deny.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
 
+    bench_parser = subparsers.add_parser(
+        "bench",
+        help="Verification & benchmark harness commands (`run`, `record`, `replay`)",
+    )
+    bench_sub = bench_parser.add_subparsers(dest="bench_command", required=True)
+
+    bench_run = bench_sub.add_parser("run", help="Execute scenarios and benign replay suite")
+    bench_run.add_argument("--all", action="store_true", help="Run full scenario + adapter suite")
+    bench_run.add_argument("--fast", action="store_true", help="Run fast CI subset only")
+    bench_run.add_argument("--scenarios-dir", type=Path, default=None, help="Custom scenarios dir")
+    bench_run.add_argument("--benign-traces", type=Path, default=None, help="Benign traces path")
+    bench_run.add_argument(
+        "--no-adapters",
+        action="store_true",
+        help="Skip built-in public benchmark adapters",
+    )
+    bench_run.add_argument("--mcpsecbench-path", type=Path, default=None, help="MCPSecBench JSON")
+    bench_run.add_argument(
+        "--mcpsafetybench-path",
+        type=Path,
+        default=None,
+        help="Local MCP-SafetyBench JSON/JSONL tasks file",
+    )
+    bench_run.add_argument(
+        "--llm-agent",
+        action="store_true",
+        help="Enable optional multi-seed agent harness mode",
+    )
+    bench_run.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Fixed random seeds (default: 42)",
+    )
+    bench_run.add_argument("--out-json", type=Path, default=None, help="JSON report output path")
+    bench_run.add_argument("--out-md", type=Path, default=None, help="Markdown report output path")
+    bench_run.add_argument(
+        "--allow-invalid",
+        action="store_true",
+        help="Report invalid scenarios without failing exit code",
+    )
+
+    bench_rec = bench_sub.add_parser(
+        "record",
+        help="Scrub and export a session from SQLite evidence DB into a benign replay YAML",
+    )
+    bench_rec.add_argument("--db", type=Path, default=Path("./mcpgw.db"), help="Evidence SQLite DB")
+    bench_rec.add_argument("--out", required=True, type=Path, help="Output YAML path")
+    bench_rec.add_argument("--name", default="recorded-session", help="Trace suite name")
+    bench_rec.add_argument("--run-id", default=None, help="Optional run_id filter")
+    bench_rec.add_argument("--limit", type=int, default=100, help="Max calls to record")
+
+    bench_rep = bench_sub.add_parser("replay", help="Replay benign trace YAML suite(s)")
+    bench_rep.add_argument("trace_path", type=Path, help="Benign trace YAML file or directory")
+    bench_rep.add_argument("--seed", type=int, default=42, help="Seed for replay")
+
     return parser
 
 
@@ -649,6 +706,18 @@ def _cmd_approvals_decide(
     return 0
 
 
+def _cmd_bench(args: argparse.Namespace) -> int:
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    try:
+        from bench.phase7 import run_cli_bench
+    except ImportError as exc:
+        print(f"Benchmark harness unavailable from working directory: {exc}", file=sys.stderr)
+        return 1
+    return run_cli_bench(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the mcpgw CLI and return an exit status code."""
     _load_dotenv(Path.cwd() / ".env")
@@ -739,6 +808,9 @@ def main(argv: list[str] | None = None) -> int:
                 db=args.db,
                 config=args.config,
             )
+
+    if args.command == "bench":
+        return _cmd_bench(args)
 
     parser.error(f"Unknown command: {args.command}")
     return 2
