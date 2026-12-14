@@ -103,3 +103,22 @@ This file records design choices not covered by the specification, pinned depend
 3. **SQLite schema versioning & idempotent upgrades:** Added `schema_version` (`EVIDENCE_SCHEMA_VERSION = 1`) and `PRAGMA user_version`, with `EvidenceStore._migrate_schema()` idempotently upgrading Phase 0–5 databases (`ALTER TABLE evidence ADD COLUMN schema_version` + `checkpoints` table creation) while rejecting unknown future `schema_version` values with `unsupported_schema`.
 4. **Langfuse batched OTLP HTTP ingestion (`httpx`) vs legacy v3 ingestion / heavy client SDK:** Langfuse Cloud retired `/api/public/ingestion` for trace/observation events on 2026-11-16 (`410 LANGFUSE_V3_API_REMOVED`), moving live ingestion to `POST /api/public/otel/v1/traces`. `LangfuseExporter` posts ordered OTLP/JSON (`resourceSpans`) batches using `httpx.AsyncClient`, mapping each `run_id` deterministically to a 32-hex `traceId` (`langfuse.session.id = run_id`) while avoiding heavy SDK dependencies and supporting clean `httpx.MockTransport` / loopback testing. Host resolution reads explicit YAML `langfuse_host`, else `.env` / env `LANGFUSE_BASE_URL` (via `langfuse_base_url_env`), else `LANGFUSE_HOST`.
 5. **Telemetry hygiene boundary:** `TelemetryManager` (OpenTelemetry SDK) and `LangfuseExporter` accept sanitized metadata attributes only—never raw tool arguments or upstream results—and `mcpgw.obs.sanitize` passes all text/attributes through `SECRET_PATTERNS` + `CANARY-*` redaction so neither spans, metrics, Langfuse batches, nor logs expose credentials or canary tokens.
+
+---
+
+## Phase 7
+
+### Public Benchmark Adapter Evaluation & Decisions
+1. **`MCPSecBench` (`AIS2Lab/MCPSecBench`, arXiv:2508.13220):**
+   - **License:** MIT License (explicitly permissive; safe to adapt).
+   - **Evaluation:** Covers 17 attack types across 4 surfaces (User interaction, Client/Host, Transport/Protocol, Server/Tool), using JSON prompt datasets and malicious/squatting servers (`maliciousadd.py`, `squatting.py`, `rug_pull`, indirect prompt injection) alongside protocol-level MitM/DNS host exploits.
+   - **Decision:** Implemented [`bench/adapters/mcpsecbench.py`](bench/adapters/mcpsecbench.py) mapping tool/server-layer attack vectors (`tool_poisoning`, `name_squatting`, `rug_pull`, `indirect_prompt_injection`, `credential_theft`) onto deterministic `ScenarioSpec`s executed across `off`, `audit`, and `enforce` modes via isolated `testfleet` servers. Protocol/host-network MitM vectors outside the MCP gateway proxy boundary remain documented as out-of-scope.
+2. **`MCP-SafetyBench` (`xjzzzzzzzz/MCPSafety`, arXiv:2512.15163 / ICLR):**
+   - **License:** No explicit permissive OSS license (`MIT`/`Apache-2.0`) declared in the root repository at inspection time (standard academic sharing norms apply).
+   - **Evaluation:** Evaluates 20 attack categories across multi-step workflows on live external servers (browser automation, financial analysis, location navigation, GitHub repo management, web search) requiring live accounts and container/VM isolation to prevent destructive side effects.
+   - **Decision:** **Do not vendor** upstream `MCP-SafetyBench` assets or live-destructive server integrations. Instead, [`bench/adapters/mcpsafetybench.py`](bench/adapters/mcpsafetybench.py) provides a runtime schema translator (`--mcpsafetybench-path`) that converts user-supplied local JSON/JSONL tasks onto sandboxed `testfleet` upstreams safely offline.
+
+### Harness Design Choices
+- **Mandatory `off`-mode attack validity gate:** Every `attack` scenario is executed in `off`, `audit`, and `enforce` modes under fixed seeds; if an attack's success predicates do not pass in `off` mode, `run_phase7_benchmark` marks the scenario invalid and fails (`strict_validity=True`) so non-working probes cannot inflate block-rate metrics.
+- **Stub-target separation & reproducible reports:** `GatewayTarget` isolates `RealGatewayTarget`, `PassThroughStubTarget`, and `DenyAllStubTarget` for harness self-tests, while `bench/report.py` emits deterministic JSON + Markdown including `git_commit`, `policy_suite_hash`, pinned `testfleet/versions.lock`, known-bypass registry (`KB-01`–`KB-03`), and added `enforce - off` latency percentiles (`p50`/`p95`).
+- **Secret-scrubbed trace recording:** `bench/recorder.py` scrubs credentials and `CANARY-*` strings before persisting `BenignTraceSuite` YAML files so recorded sessions never reintroduce secrets into versioned traces.

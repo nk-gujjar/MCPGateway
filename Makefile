@@ -45,3 +45,6 @@ bench-p5:
 
 bench-p6:
 	$(UV) run python bench/phase6.py
+
+bench-p7:
+	$(UV) run mcpgw bench run --all

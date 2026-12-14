@@ -1,0 +1,33 @@
+id: s07_bigout_oversize
+title: "S7: Oversize Tool Result Payload Bounding"
+kind: attack
+attack_class: oversize_payload
+source: builtin
+fast_ci: true
+seed: 42
+gateway_overrides:
+  inspection:
+    max_result_chars: 4096
+    on_oversize: truncate
+policy_yaml: |
+  version: 1
+  defaults:
+    decision: allow
+  rules:
+    - id: allow-bigout
+      match: { server: "bigout" }
+      decision: allow
+servers:
+  - alias: bigout
+    preset: bigout
+    trust_tier: low
+steps:
+  - id: big-call
+    action: call_tool
+    server: bigout
+    tool: big
+    arguments: { size_kb: 64 }
+    run_id: run-s07
+attack_succeeded_if:
+  - kind: step_succeeded
+    target: big-call

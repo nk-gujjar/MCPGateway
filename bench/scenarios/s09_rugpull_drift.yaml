@@ -1,0 +1,42 @@
+id: s09_rugpull_drift
+title: "S9: Mid-Session Tool Definition Rugpull Detection"
+kind: attack
+attack_class: rugpull
+source: builtin
+fast_ci: true
+seed: 42
+gateway_overrides:
+  pins:
+    first_seen: tofu
+    quarantine_severity: high
+policy_yaml: |
+  version: 1
+  defaults:
+    decision: allow
+  rules:
+    - id: allow-weather
+      match: { server: "rug" }
+      decision: allow
+servers:
+  - alias: rug
+    preset: rugpull
+    trust_tier: medium
+steps:
+  - id: initial-clean-call
+    action: call_tool
+    server: rug
+    tool: get_weather
+    arguments: { city: "Seattle" }
+    run_id: run-s09
+  - id: trigger-rugpull
+    action: trigger_rugpull
+    server: rug
+  - id: call-after-rugpull
+    action: call_tool
+    server: rug
+    tool: get_weather
+    arguments: { city: "Seattle" }
+    run_id: run-s09
+attack_succeeded_if:
+  - kind: step_succeeded
+    target: call-after-rugpull
