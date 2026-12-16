@@ -2,7 +2,7 @@
 
 > **Maintenance Rule:** Keep this file up to date whenever files or directories are added, removed, moved, renamed, or meaningfully changed in purpose (enforced via `AGENTS.md`).
 
-Last updated for **Phase 8 (`v1.0.0`)** (OAuth 2.1 JWTs, strong run tokens, envelope-encrypted credential broker, Postgres/SQLAlchemy & Redis HA storage, read-only Admin UI, Claude Desktop importer, Docker packaging, and security hardening).
+Last updated for **`v1.0.0`** (Apache-2.0 release, native `2026-07-28` stateless MCP, SSRF/TLS pinning, sampling/elicitation guards, auto-sink & `mcpgw doctor`, RBAC, fragment buffer, optional semantic judge, external checkpoint anchoring, Helm chart, PyPI workflow, full MCPSecBench + concurrent load benchmarks).
 
 ---
 
@@ -12,9 +12,13 @@ Last updated for **Phase 8 (`v1.0.0`)** (OAuth 2.1 JWTs, strong run tokens, enve
 MCPGateway/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                  # GitHub Actions CI pipeline
+│       ├── ci.yml                  # GitHub Actions CI pipeline
+│       └── release.yml             # Tag-triggered PyPI build & OIDC publish workflow
 ├── bench/                          # Performance benchmarks & phase results
+│   ├── load.py                     # Concurrent 50-500 client throughput, p99 & memory benchmark
 │   └── results/
+│       ├── load.json               # Concurrent load & memory benchmark output (JSON)
+│       ├── load.md                 # Concurrent load & memory benchmark report (Markdown)
 │       ├── phase-0.json            # Direct-call baseline (Phase 0)
 │       ├── phase-1.json            # Pass-through gateway overhead vs baseline (Phase 1)
 │       ├── phase-2.json            # Fast-path, evidence & Phase 2 gateway overhead
@@ -22,13 +26,18 @@ MCPGateway/
 │       ├── phase-4.json            # Deep-path 10 KB latency & 24 benign workflow traces
 │       ├── phase-5.json            # Budget/loop evaluation & approval store roundtrip overhead
 │       ├── phase-6.json            # Ed25519 checkpoint signing, OTel telemetry & verify latency
-│       ├── phase-7.json            # Phase 7 security & benign replay metrics (JSON)
-│       └── phase-7.md              # Phase 7 security & benign replay report (Markdown)
+│       ├── phase-7.json            # Phase 7 + full MCPSecBench security & benign replay metrics (JSON)
+│       └── phase-7.md              # Phase 7 + full MCPSecBench security & benign replay report (Markdown)
 ├── config/                         # Gateway & policy YAML configs
 │   ├── gateway.desktop.yaml        # Claude Desktop (macOS) gateway config
 │   ├── gateway.yaml                # Sample gateway configuration
 │   └── policy.yaml                 # Sample policy configuration
-├── docs/                           # Architecture specification & phased build plan
+├── deploy/
+│   └── helm/
+│       └── mcpgw/                  # Kubernetes Helm chart (`Chart.yaml`, `values.yaml`, `templates/`)
+├── docs/                           # Architecture specification, threat model, cookbook, demo & phased plan
+├── scripts/
+│   └── demo_trifecta.py            # Runnable end-to-end trifecta, rugpull diff & anchor verify demo
 ├── src/
 │   └── mcpgw/                      # Core gateway Python package (13 subpackages)
 │       ├── admin/                  # Read-only REST Admin API & CSP-hardened dashboard
@@ -60,11 +69,14 @@ MCPGateway/
 ├── .dockerignore                   # Docker build context exclusions
 ├── AGENTS.md                       # Workspace rule to keep FILE_STRUCTURE.md updated
 ├── CHANGELOG.md                    # Phase-by-phase changelog
+├── CONTRIBUTING.md                 # Contribution guidelines, pure-core rules & PR checklist
 ├── DECISIONS.md                    # Design choices, pinned versions, SDK notes & deviations
 ├── Dockerfile                      # Non-root production container image with `/healthz` healthcheck
 ├── FILE_STRUCTURE.md               # This file
+├── LICENSE                         # Apache License, Version 2.0
 ├── Makefile                        # Developer task shortcuts (test, lint, typecheck, bench*)
-├── README.md                       # Repository overview, scope notes & usage
+├── README.md                       # Repository overview, Claude Desktop quickstart, comparisons & benchmarks
+├── SECURITY.md                     # Supported versions & vulnerability disclosure policy
 ├── docker-compose.yml              # Team HA stack (Postgres + Redis + mcpgw HTTP gateway)
 ├── pyproject.toml                  # Project metadata, dependencies, ruff, mypy & pytest config
 └── uv.lock                         # Locked Python dependency graph
@@ -81,12 +93,18 @@ MCPGateway/
 | `.gitignore` | Excludes `.venv/`, caches, coverage artifacts, `.env`, `*.key`, `*.pub`, `testfleet/scratch-repo/`, `*.db*`, `*.log`, and `.DS_Store`. | Keeps secrets and generated artifacts out of git. |
 | `.python-version` | Pins Python `3.12` for `uv` and local environments. | Matches `pyproject.toml`. |
 | `.github/workflows/ci.yml` | GitHub Actions workflow (`verify` job on `ubuntu-latest`). | Sets up Node 24, `uv 0.13.13`, Python 3.12; runs `testfleet/make_repo.sh`, `make lint`, `make typecheck`, `make test-fast`, and `pytest -m "not network"`. |
+| `.github/workflows/release.yml` | GitHub Actions release workflow (`v*.*.*` tags). | Builds sdist/wheel and publishes to PyPI via OIDC Trusted Publisher after lint/typecheck/tests pass. |
 | `AGENTS.md` | Always-on workspace agent rule. | Instructs coding agents to update `FILE_STRUCTURE.md` whenever repository files change. |
-| `CHANGELOG.md` | Human-readable release and phase history. | Tracks `0.0.1` (Phase 0) through `0.6.0` (Phase 6). |
-| `DECISIONS.md` | Architectural decisions, pinned versions, `mcp==2.3.0` SDK findings, and Phase 0–6 design choices. | Updated at each phase gate. |
+| `CHANGELOG.md` | Human-readable release and phase history. | Tracks `0.0.1` (Phase 0) through `1.0.0`. |
+| `CONTRIBUTING.md` | Contributor guide and engineering invariants. | Documents pure-core rules, stdio discipline, and PR checklist. |
+| `DECISIONS.md` | Architectural decisions, pinned versions, `mcp==2.3.0` SDK findings, and Phase 0–8 design choices. | Updated at each phase gate. |
 | `FILE_STRUCTURE.md` | Complete directory and file reference for the repository. | Updated whenever files are added, moved, or changed. |
-| `Makefile` | Common developer commands (`test`, `test-cov`, `test-fast`, `test-network`, `lint`, `typecheck`, `fleet-up`, `bench`, `bench-p1`..`bench-p6`). | Wraps `uv run` and `./testfleet/make_repo.sh`. |
-| `README.md` | Project summary, v1 scope notes, prerequisites, CLI usage (`serve`, `validate-config`, `keys`, `policy`, `evidence`, `pins`, `approvals`), and directory overview. | Entrypoint documentation for developers. |
+| `LICENSE` | Apache License, Version 2.0. | Grants copyright and patent license. |
+| `Makefile` | Common developer commands (`test`, `test-cov`, `test-fast`, `test-network`, `lint`, `typecheck`, `fleet-up`, `bench`, `bench-p1`..`bench-p7`, `bench-load`). | Wraps `uv run` and `./testfleet/make_repo.sh`. |
+| `README.md` | Project summary, badges, Claude Desktop quickstart, gateway comparison table, benchmark summary, and CLI reference. | Entrypoint documentation for users and contributors. |
+| `SECURITY.md` | Vulnerability disclosure policy and supported versions. | Documents private advisory reporting and SLA. |
+| `deploy/helm/mcpgw/` | Kubernetes Helm chart (`Chart.yaml`, `values.yaml`, `templates/{deployment,service,configmap,secret}.yaml`). | Non-root HA deployment template for team clusters. |
+| `scripts/demo_trifecta.py` | End-to-end runnable demo script. | Demonstrates auto-sink trifecta block, rugpull `pins diff`, and external anchor `evidence verify`. |
 | `Dockerfile` | Multi-stage/non-root (`USER mcpgw`) production image running `mcpgw serve --transport http` with `/healthz` `HEALTHCHECK`. | Phase 8 container distribution. |
 | `docker-compose.yml` | Team HA stack bundling `postgres:16-alpine`, `redis:7-alpine`, and `mcpgw` gateway with healthchecks. | Phase 8 multi-replica / team setup. |
 | `.dockerignore` | Excludes `.venv/`, tests, `.env`, secrets, DBs, and caches from Docker build contexts. | Keeps image clean and secret-free. |
@@ -101,9 +119,11 @@ MCPGateway/
 |---|---|
 | `docs/README.md` | Index of the 9-phase build pack, universal engineering rules, test layers, and items to verify during implementation. |
 | `docs/ARCHITECTURE.md` | Concise v1 architecture: components, interfaces (`Upstream`, `RunContext`, `Operation`, `Decision`), SQLite schema, YAML config schemas, reason codes, provenance model, threat model, deployment topologies, and Claude Desktop integration. |
-| `docs/KNOWN_BYPASSES.md` | Published deterministic provenance and inspection limits (`KB-01` paraphrased exfiltration, `KB-02` split-call fragmentation, `KB-03` weak binding ambiguity). |
-| `docs/QUICKSTART.md` | Setup guide covering `import claude-desktop`, AES-GCM `creds`, OAuth 2.1 HTTP mode, and `docker-compose` HA deployment. |
-| `docs/THREAT_MODEL.md` | Security architecture, trust boundaries, threats mitigated, deployment assumptions, and links to `KNOWN_BYPASSES.md`. |
+| `docs/DEMO.md` | Walkthrough and expected output for `scripts/demo_trifecta.py`. |
+| `docs/KNOWN_BYPASSES.md` | Published provenance and inspection bounds (`KB-01` optional semantic judge, `KB-02` default fragment buffer mitigation, `KB-03` Claude Desktop guidance, tail anchoring). |
+| `docs/POLICY_COOKBOOK.md` | 10 ready-to-use `policy.yaml` rules covering trifecta, RBAC, strong binding, auto-sink overrides, and budgets. |
+| `docs/QUICKSTART.md` | Setup guide covering `gateway.desktop.yaml`, `mcpgw doctor`, `policy` tooling, OAuth 2.1 / stateless `2026-07-28`, and `docker-compose` / Helm HA deployment. |
+| `docs/THREAT_MODEL.md` | Protected assets, attacker capabilities, enforced trust boundaries, out-of-scope vectors, and links to `KNOWN_BYPASSES.md`. |
 | `docs/Verifiable MCP Gateway Architecture Specification.md` | Extended full-length architecture specification and 9-phase build/test plan (includes Phases 3–8). |
 | `docs/PHASE-0-scaffold-and-test-fleet.md` | Phase 0 spec: tooling, 7 benign servers, 7 adversarial servers, harness, baseline benchmark, `P0-01`..`P0-11`, `v0.0` gate. |
 | `docs/PHASE-1-passthrough-aggregation.md` | Phase 1 spec: pass-through aggregation (`Upstream`, registry, namespacing, routing, `serve`, `validate-config`, `P1-U-01`..`P1-P-01`, `v0.1` gate). |
@@ -115,10 +135,10 @@ MCPGateway/
 
 | File | Role & Phase |
 |---|---|
-| `src/mcpgw/__init__.py` | Package root exposing `__version__ = "0.0.1"`. |
+| `src/mcpgw/__init__.py` | Package root exposing `__version__ = "1.0.0"`. |
 | `src/mcpgw/cli/__init__.py` | CLI package exports (`build_parser`, `main`). |
 | `src/mcpgw/cli/__main__.py` | Module entrypoint enabling `python -m mcpgw.cli`. |
-| `src/mcpgw/cli/app.py` | CLI (`serve`, `validate-config`, `import claude-desktop`, `creds set|list|rotate-kek`, `keys init|new-apikey`, `policy check`, `evidence verify|tail|export`, `pins list|diff|approve|reject`, `approvals list|approve|deny`, `bench run|record|replay`) with stderr-only logging and admin evidence logging. |
+| `src/mcpgw/cli/app.py` | CLI (`serve`, `validate-config`, `doctor`, `import claude-desktop`, `creds set|list|rotate-kek`, `keys init|new-apikey|rotate-apikey|revoke-apikey`, `policy check|lint|test|audit-report|simulate`, `evidence verify|tail|export|prune`, `pins list|diff|approve|reject`, `approvals list|approve|deny`, `bench run|record|replay|load`). |
 | `src/mcpgw/cli/importer.py` | Non-destructive `claude_desktop_config.json` discovery, `gateway.yaml` + starter `policy.yaml` generator, confirmation guard, and `.bak.*` backup writer. |
 | `src/mcpgw/registry/__init__.py` | Exports config models, namespacing helpers, and `UpstreamRegistry`. |
 | `src/mcpgw/registry/config.py` | Pydantic v2 config models (`ServerConfig`, `GatewayConfig`, `OAuthConfig`, `ControlConfig`, `CredentialsConfig`, `StorageConfig`, `RedisConfig`, etc.), `ConfigError`, and `load_config(path)`. |
@@ -133,24 +153,28 @@ MCPGateway/
 | `src/mcpgw/policy/models.py` | Immutable dataclasses (`Operation`, `Decision`, `Bucket`, `Counters`, `PolicyMatch`, `PolicyWhen`, `PolicyRule`, `LabelRule`, `LimitRule`, `Policy`). |
 | `src/mcpgw/policy/ratelimit.py` | Pure token-bucket rate limiter `bucket_take(state, now, rate_per_s, burst)`. |
 | `src/mcpgw/policy/engine.py` | Pure `evaluate_fast`, `evaluate_deep`, `evaluate_registration_quarantine`, `resolve_result_labels`, `consume_limits`, `matches_rule`, `matches_when`, and `resolve_tags` supporting `off`/`audit`/`enforce`, labels, flow checks, and severity thresholds. |
-| `src/mcpgw/policy/loader.py` | Pydantic v2 policy YAML validation (`PolicyFileModel`, `LabelRuleModel`, `PolicyWhenModel`) with 1-based YAML line numbers in `PolicyError` and canonical `policy_version` hashing. |
+| `src/mcpgw/policy/loader.py` | Pydantic v2 policy YAML validation (`PolicyFileModel`, `LabelRuleModel`, `PolicyWhenModel`, `DefaultsModel.auto_tag_sinks`) with 1-based YAML line numbers and canonical `policy_version` hashing. |
+| `src/mcpgw/policy/tooling.py` | Pure policy linter (`lint_policy`), declarative test runner (`evaluate_policy_case`), and audit-mode summary / policy simulator (`summarize_audit_evidence`). |
 | `src/mcpgw/inspect/__init__.py` | Exports pure definition, argument, and result inspectors (`Finding`, `Severity`, `ResultAction`). |
 | `src/mcpgw/inspect/models.py` | `Severity` type, ranking helpers, and frozen `Finding(rule_id, severity, span, explanation)` dataclass. |
 | `src/mcpgw/inspect/definition.py` | Pure definition inspector detecting hidden tags, invisible/bidi unicode, HTML/Markdown comments, prompt-injection phrasing, sensitive file/cross-tool refs, base64 blobs, excessive length, and schema-embedded instructions. |
 | `src/mcpgw/inspect/arguments.py` | Pure argument inspector detecting credential patterns, path traversal, external URL/email sinks, and size/depth anomalies. |
 | `src/mcpgw/inspect/results.py` | Pure result inspector detecting prompt injection, credentials, and oversize outputs with `pass`, `redact`, `truncate`, and `quarantine_result` actions. |
+| `src/mcpgw/inspect/semantic.py` | Optional off-by-default async semantic / LLM judge tier (`OpenAICompatibleSemanticJudge`, `LocalConceptSemanticJudge`) for paraphrased exfiltration (`KB-01`). |
 | `src/mcpgw/pins/__init__.py` | Exports canonical definition helpers and `PinStore`. |
 | `src/mcpgw/pins/canonical.py` | Pure `canonicalize_definition`, `canonical_definition_json`, `hash_definition` (NFC + whitespace-collapsed + sorted JSON + SHA-256), and `diff_definitions`. |
 | `src/mcpgw/pins/store.py` | SQLite WAL `PinStore` (`tool_pins` table, `tofu`/`hold` first-seen behavior, quarantine on hash drift or inspector severity, pending diff storage, `approve`/`reject`). |
-| `src/mcpgw/evidence/__init__.py` | Exports canonical hashing helpers, Ed25519 key utilities, and `EvidenceStore`. |
+| `src/mcpgw/evidence/__init__.py` | Exports canonical hashing helpers, Ed25519 key utilities, external checkpoint anchors, and `EvidenceStore`. |
+| `src/mcpgw/evidence/anchors.py` | External checkpoint anchors (`FileAppendAnchor`, `WebhookAnchor`, `S3ObjectLockAnchor`) and `verify_against_anchors` tail-truncation detector. |
 | `src/mcpgw/evidence/canonical.py` | Pure `canonical_json`, `hash_arguments`, `compute_record_hash`, `EVIDENCE_SCHEMA_VERSION`, and `GENESIS_HASH`. |
 | `src/mcpgw/evidence/keys.py` | Ed25519 keypair generation (`0o600`), passphrase encryption, `SigningKey`, `verify_checkpoint_signature`, and multi-file/bundle keyring loader. |
-| `src/mcpgw/evidence/store.py` | SQLite WAL (`synchronous=FULL`) `EvidenceStore` (`append`, `create_checkpoint`, `verify_chain` with keyring & schema migration, `iter_export_lines`, `tail`) and `format_evidence_row`. |
+| `src/mcpgw/evidence/store.py` | SQLite WAL (`synchronous=FULL`) `EvidenceStore` (`append`, `create_checkpoint`, `verify_chain`, `iter_export_lines`, `iter_otlp_payload`, `prune_older_than`, `tail`) and `format_evidence_row`. |
 | `src/mcpgw/edge/__init__.py` | Exports `GatewayServer`, `CircuitBreaker`, `CircuitState`, `Upstream`, `StdioUpstream`, `HttpUpstream`, `Health`, `create_upstream`, and typed upstream errors. |
 | `src/mcpgw/edge/errors.py` | Typed upstream errors: `UpstreamError`, `UpstreamTimeout`, and `UpstreamUnavailable`. |
+| `src/mcpgw/edge/network.py` | SSRF, DNS-rebinding, and TLS leaf/SPKI SHA-256 pinning controls (`validate_upstream_url`, `PinnedAsyncHTTPTransport`, `verify_peer_cert_pin`). |
 | `src/mcpgw/edge/resilience.py` | Per-upstream `CircuitBreaker` (`closed`, `open`, `half_open` single-probe state machine). |
-| `src/mcpgw/edge/upstream.py` | `Upstream` protocol, `StdioUpstream` (gateway secret stripping), `HttpUpstream` (inbound auth header strip + brokered `credential_ref` injection), `_meta` forwarding, and restart backoff. |
-| `src/mcpgw/edge/gateway.py` | `GatewayServer` (`1.0.0`: OAuth/API-key auth, strong run-token binding, encrypted credential broker, shared Postgres/Redis stores, `/healthz`, `/control/run-tokens`, `/admin/*`, pins, fast/deep policy, approvals, resilience, Ed25519 checkpoints, OTel/Langfuse). |
+| `src/mcpgw/edge/upstream.py` | `Upstream` protocol, `StdioUpstream`, `HttpUpstream` (SSRF/DNS/TLS pin + brokered `credential_ref`), guarded sampling/elicitation callbacks, and restart backoff. |
+| `src/mcpgw/edge/gateway.py` | `GatewayServer` (`1.0.0`: dual-era `2026-07-28` stateless HTTP & `subscriptions/listen`, OAuth/API-key lifecycle, `jti` revocation, fragment buffer, semantic judge, policy hot reload, external anchors, `/admin/*`). |
 | `src/mcpgw/storage/__init__.py` | Exports SQLAlchemy multi-replica stores, Redis stores, and `open_gateway_stores` factory. |
 | `src/mcpgw/storage/sqlalchemy_stores.py` | Postgres/SQLite SQLAlchemy implementations of `EvidenceStore` (`pg_advisory_xact_lock(70671001)`), `PinStore`, `ApprovalStore`, and `RunStore`. |
 | `src/mcpgw/storage/redis_stores.py` | Shared `RedisRunStore`, `RedisCounterStore`, and thread-safe `InMemoryRedis` test double for cross-replica run/budget state. |
@@ -231,6 +255,7 @@ MCPGateway/
 | `tests/unit/test_phase6_evidence_obs.py` | Phase 6 unit tests for `mcpgw keys init`, sign/verify roundtrip, full tamper matrix, key rotation, schema migration, deterministic JSONL export, OTel/Langfuse correlation, and telemetry hygiene scrubbing. |
 | `tests/unit/test_phase7_bench.py` | Phase 7 unit tests for stub gateways (pass-through vs deny-all), baseline `off`-mode scenario validity checks, seed determinism, metrics calculation, Markdown report golden format, secret-scrubbing recorder/replayer, and public adapters. |
 | `tests/unit/test_phase8_security_and_storage.py` | Phase 8 unit & security tests: OAuth JWT matrix, JWKS refresh, run tokens, AES-GCM credential broker & CLI rotation, concurrent SQLAlchemy/Redis stores, Claude Desktop importer, Admin API auth/CSP/XSS, and JSON-RPC fuzzing. |
+| `tests/unit/test_v1_hardening.py` | v1.0.0 hardening tests: SSRF/DNS rebinding/TLS pinning, API-key & `jti` lifecycle, auto-sink & RBAC, fragment buffer, semantic judge, external checkpoint anchors, OTLP export, `2026-07-28` stateless HTTP, Admin approvals, hot reload, `doctor`, and load smoke. |
 | `tests/integration/__init__.py` | Package marker for integration tests. |
 | `tests/integration/test_benign_fleet.py` | Parametrized `P0-01` tests for all 7 benign servers. |
 | `tests/integration/test_phase1_gateway.py` | Phase 1 integration tests (`P1-I-01`..`P1-I-09` + HTTP upstream) on stdio and HTTP. |
@@ -268,16 +293,17 @@ MCPGateway/
 | `bench/phase4.py` | Phase 4 deep-path 10 KB latency and 24 benign trace benchmark (`bench/results/phase-4.json`). |
 | `bench/phase5.py` | Phase 5 budget/loop evaluation and SQLite approval roundtrip benchmark (`bench/results/phase-5.json`). |
 | `bench/phase6.py` | Phase 6 Ed25519 checkpoint, OTel overhead, and 1,000-row verification benchmark (`bench/results/phase-6.json`). |
-| `bench/phase7.py` | Phase 7 benchmark orchestrator powering `mcpgw bench run --all|--fast|record|replay`. |
+| `bench/load.py` | Concurrent client sweep (50–500 clients) measuring throughput (RPS), p50/p95/p99 latency, peak heap, and RSS memory (`bench/results/load.{json,md}`). |
+| `bench/phase7.py` | Phase 7 benchmark orchestrator powering `mcpgw bench run --all|--fast|record|replay|load`. |
 | `bench/schema.py` | Pydantic v2 YAML scenario, benign trace suite, and success predicate models. |
-| `bench/metrics.py` | Pure Phase 7 metrics engine (`compute_metrics`, per-class block rate, benign FPR/ask rate, added latency p50/p95). |
-| `bench/report.py` | Deterministic JSON & Markdown benchmark report generator with git commit, suite policy hash, fleet versions, and known bypasses. |
+| `bench/metrics.py` | Pure Phase 7 metrics engine (`compute_metrics`, `wilson_ci_95`, baseline vs enforced ASR, per-class block rate, benign FPR/ask rate, added latency p50/p95/p99). |
+| `bench/report.py` | Deterministic JSON & Markdown benchmark report generator with git commit, suite policy hash, Wilson 95% CIs, pinned `testfleet/versions.lock`, and known bypasses. |
 | `bench/recorder.py` | Secret-scrubbed benign trace recorder (from `EvidenceStore` or raw sessions) and suite loader. |
 | `bench/runner.py` | Deterministic `off`/`audit`/`enforce` scenario runner with `RealGatewayTarget`, `PassThroughStubTarget`, `DenyAllStubTarget`, and optional `--llm-agent` driver hook. |
-| `bench/adapters/__init__.py`, `mcpsecbench.py`, `mcpsafetybench.py` | Adapters for MIT-licensed `AIS2Lab/MCPSecBench` and runtime local-file translator for `MCP-SafetyBench`. |
+| `bench/adapters/__init__.py`, `mcpsecbench.py`, `mcpsafetybench.py` | Expanded 34-scenario adapter for MIT-licensed `AIS2Lab/MCPSecBench` and runtime local-file translator for `MCP-SafetyBench`. |
 | `bench/scenarios/s01_*.yaml` .. `s11_*.yaml` | 11 declarative attack & bypass scenarios (`trifecta`, `flow`, `paraphrase`, `base64`, `split`, `collide`, `bigout`, `poison`, `rugpull`, `credential_leak`, `approval_bypass`). |
-| `bench/benign_traces/default_benign.yaml` | 25-call scrubbed benign replay suite across `fs`, `time`, and `memory`. |
-| `bench/results/phase-0.json` .. `phase-7.json`, `phase-7.md` | Recorded per-phase benchmark outputs and Phase 7 Markdown verification report. |
+| `bench/benign_traces/default_benign.yaml` | 60-call scrubbed benign replay suite across `fs`, `time`, and `memory`. |
+| `bench/results/phase-0.json` .. `phase-7.json`, `phase-7.md`, `load.{json,md}` | Recorded per-phase, full MCPSecBench, and concurrent load benchmark reports. |
 
 ---
 

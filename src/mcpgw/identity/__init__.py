@@ -12,6 +12,8 @@ from mcpgw.identity.auth import (
 from mcpgw.identity.models import IdentityRecord, RunContext, RunTokenClaims
 from mcpgw.identity.oauth import OAuthVerifier
 from mcpgw.identity.tokens import (
+    JtiRevocationStore,
+    MemoryJtiRevocationStore,
     issue_run_token,
     resolve_run_token_secret,
     verify_run_token,
@@ -20,6 +22,8 @@ from mcpgw.identity.tokens import (
 __all__ = [
     "Authenticator",
     "IdentityRecord",
+    "JtiRevocationStore",
+    "MemoryJtiRevocationStore",
     "OAuthVerifier",
     "RunContext",
     "RunTokenClaims",

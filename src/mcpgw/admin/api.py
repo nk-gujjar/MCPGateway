@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import secrets
+import time
 from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
@@ -13,7 +15,7 @@ from starlette.routing import Route
 from mcpgw.admin.dashboard import render_admin_dashboard_html
 from mcpgw.evidence.store import EvidenceInput
 from mcpgw.identity.models import IdentityRecord
-from mcpgw.identity.tokens import issue_run_token
+from mcpgw.identity.tokens import issue_run_token, verify_run_token
 
 if TYPE_CHECKING:
     from mcpgw.edge.gateway import GatewayServer
@@ -181,10 +183,52 @@ def build_admin_routes(gateway: GatewayServer) -> list[Route]:
                 "run_token": token,
                 "run_id": claims.run_id,
                 "identity": claims.identity,
+                "jti": claims.jti,
                 "binding": "strong",
                 "expires_at": claims.exp,
             }
         )
+
+    async def revoke_control_run_token(request: Request) -> JSONResponse:
+        ident = _caller_identity(gateway, request)
+        if ident is None:
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        raw_tok = body.get("run_token")
+        jti_val = body.get("jti")
+        exp_val = body.get("exp")
+        if isinstance(raw_tok, str) and raw_tok.strip():
+            claims = verify_run_token(
+                raw_tok.strip(),
+                gateway._run_token_secret,
+                expected_identity=ident.id,
+            )
+            if claims is None:
+                return JSONResponse({"error": "Invalid or foreign run_token"}, status_code=400)
+            jti_val = claims.jti
+            exp_val = claims.exp
+        if not isinstance(jti_val, str) or not jti_val.strip():
+            return JSONResponse({"error": "run_token or jti is required"}, status_code=400)
+        exp_int = int(exp_val) if isinstance(exp_val, int | float) else int(time.time() + 3600)
+        gateway._jti_revocations.revoke(jti_val.strip(), exp=exp_int)
+        with contextlib.suppress(Exception):
+            await gateway.evidence.append(
+                EvidenceInput(
+                    kind="admin",
+                    identity=ident.id,
+                    findings=[f"jti:{jti_val.strip()}"],
+                    decision="deny",
+                    reason="control.run_token_revoked",
+                    policy_version=gateway.policy.policy_version,
+                    mode=gateway.config.mode,
+                )
+            )
+        return JSONResponse({"revoked": True, "jti": jti_val.strip()})
 
     def _require_admin(request: Request) -> JSONResponse | None:
         if not gateway._control_cfg.admin_enabled:
@@ -246,6 +290,88 @@ def build_admin_routes(gateway: GatewayServer) -> list[Route]:
             return denied
         return JSONResponse({"servers": _health_snapshot(gateway)})
 
+    async def admin_decide_approval(request: Request) -> JSONResponse:
+        denied = _require_admin(request)
+        if denied is not None:
+            return denied
+        if not gateway._control_cfg.admin_approvals_enabled:
+            return JSONResponse({"error": "Admin approval mutations disabled"}, status_code=403)
+        ident = _caller_identity(gateway, request)
+        actor = ident.id if ident is not None else "admin-ui"
+        approval_id = str(request.path_params.get("approval_id", "")).strip()
+        action = str(request.path_params.get("action", "")).strip().lower()
+        if action not in {"approve", "deny"}:
+            return JSONResponse({"error": "Invalid action"}, status_code=400)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        scope = str(body.get("scope", "call"))
+        if scope not in {"call", "run", "window"}:
+            return JSONResponse({"error": "scope must be call, run, or window"}, status_code=400)
+        ttl_raw = body.get("ttl_s")
+        ttl_s = (
+            float(ttl_raw)
+            if isinstance(ttl_raw, int | float) and not isinstance(ttl_raw, bool) and ttl_raw > 0
+            else None
+        )
+        try:
+            if action == "approve":
+                res_or_coro: Any = gateway.approvals.approve(
+                    approval_id, scope=scope, actor=actor, ttl_s=ttl_s
+                )
+                rec = await res_or_coro if inspect.isawaitable(res_or_coro) else res_or_coro
+                decision_str = "allow"
+                reason_str = "approval.approved"
+            else:
+                res_or_coro = gateway.approvals.deny(approval_id, actor=actor)
+                rec = await res_or_coro if inspect.isawaitable(res_or_coro) else res_or_coro
+                decision_str = "deny"
+                reason_str = "approval.denied"
+        except (KeyError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+
+        with contextlib.suppress(Exception):
+            await gateway.evidence.append(
+                EvidenceInput(
+                    kind="admin",
+                    identity=actor,
+                    run_id=rec.run_id,
+                    server=rec.server,
+                    tool=rec.tool,
+                    args_hash=rec.args_hash,
+                    findings=[f"approval_id:{rec.id}", f"scope:{rec.scope or '-'}"],
+                    decision=decision_str,
+                    reason=reason_str,
+                    rule_id=rec.rule_id,
+                    policy_version=gateway.policy.policy_version,
+                    mode=gateway.config.mode,
+                )
+            )
+        return JSONResponse(
+            {
+                "id": rec.id,
+                "status": rec.status,
+                "scope": rec.scope,
+                "decided_by": rec.decided_by,
+                "decided_at": rec.decided_at,
+            }
+        )
+
+    async def admin_reload_policy(request: Request) -> JSONResponse:
+        denied = _require_admin(request)
+        if denied is not None:
+            return denied
+        ident = _caller_identity(gateway, request)
+        actor = ident.id if ident is not None else "admin-ui"
+        try:
+            new_ver = await gateway.reload_policy(actor=actor)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"reloaded": True, "policy_version": new_ver})
+
     async def admin_ui(request: Request) -> HTMLResponse:
         if not gateway._control_cfg.admin_enabled:
             return HTMLResponse("Admin UI disabled", status_code=404)
@@ -269,11 +395,16 @@ def build_admin_routes(gateway: GatewayServer) -> list[Route]:
     return [
         Route("/healthz", healthz, methods=["GET"]),
         Route("/control/run-tokens", issue_control_run_token, methods=["POST"]),
+        Route("/control/run-tokens/revoke", revoke_control_run_token, methods=["POST"]),
         Route("/admin/", admin_ui, methods=["GET"]),
         Route("/admin", admin_ui, methods=["GET"]),
         Route("/admin/api/overview", admin_overview, methods=["GET"]),
         Route("/admin/api/decisions", admin_decisions, methods=["GET"]),
         Route("/admin/api/pins", admin_pins, methods=["GET"]),
         Route("/admin/api/approvals", admin_approvals, methods=["GET"]),
+        Route(
+            "/admin/api/approvals/{approval_id}/{action}", admin_decide_approval, methods=["POST"]
+        ),
+        Route("/admin/api/policy/reload", admin_reload_policy, methods=["POST"]),
         Route("/admin/api/health", admin_health, methods=["GET"]),
     ]

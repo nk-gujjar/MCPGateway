@@ -244,6 +244,9 @@ class RedisRunStore:
     def _weak_key(self, identity: str) -> str:
         return f"{self.prefix}:weak_run:{identity}"
 
+    def _frag_key(self, run_id: str) -> str:
+        return f"{self.prefix}:run_frags:{run_id}"
+
     def resolve_run_sync(
         self,
         identity: str,
@@ -450,6 +453,48 @@ class RedisRunStore:
             run_id,
             ttl_s=ttl_s,
             now=now,
+        )
+
+    def record_egress_fragment_sync(
+        self,
+        run_id: str,
+        fragment_json: str,
+        *,
+        max_calls: int = 8,
+        max_chars: int = 4096,
+    ) -> None:
+        if not fragment_json:
+            return
+        fk = self._frag_key(run_id)
+        self.client.rpush(fk, fragment_json[:max_chars])
+        self.client.ltrim(fk, -max(1, max_calls), -1)
+        self.client.expire(fk, int(self.ttl_s))
+
+    async def record_egress_fragment(
+        self,
+        run_id: str,
+        fragment_json: str,
+        *,
+        max_calls: int = 8,
+        max_chars: int = 4096,
+    ) -> None:
+        await asyncio.to_thread(
+            self.record_egress_fragment_sync,
+            run_id,
+            fragment_json,
+            max_calls=max_calls,
+            max_chars=max_chars,
+        )
+
+    def get_egress_fragments_sync(self, run_id: str, *, max_calls: int = 8) -> list[str]:
+        raw_items = self.client.lrange(self._frag_key(run_id), -max(1, max_calls), -1)
+        return [_b2s(item) for item in raw_items]
+
+    async def get_egress_fragments(self, run_id: str, *, max_calls: int = 8) -> list[str]:
+        return await asyncio.to_thread(
+            self.get_egress_fragments_sync,
+            run_id,
+            max_calls=max_calls,
         )
 
 

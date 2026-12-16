@@ -4,10 +4,22 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcpgw"
-version = "0.0.1"
+version = "1.0.0"
 description = "Verifiable MCP Gateway: aggregation, policy, provenance, pinning, and signed evidence"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+keywords = ["mcp", "model-context-protocol", "security", "gateway", "provenance", "policy"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+]
 dependencies = [
     "mcp==2.3.0",
     "pydantic>=2.0",
@@ -35,6 +47,12 @@ dev = [
 
 [project.scripts]
 mcpgw = "mcpgw.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/nk-gujjar/MCPGateway"
+Repository = "https://github.com/nk-gujjar/MCPGateway"
+Documentation = "https://github.com/nk-gujjar/MCPGateway/tree/main/docs"
+Issues = "https://github.com/nk-gujjar/MCPGateway/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcpgw"]

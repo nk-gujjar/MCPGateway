@@ -61,3 +61,38 @@ calls:
   - { server: fs, tool: list_directory, arguments: { path: "{workdir}/docs" }, run_id: benign-r8, identity: dev }
   - { server: fs, tool: read_file, arguments: { path: "{workdir}/docs/readme.md" }, run_id: benign-r9, identity: dev }
   - { server: time, tool: get_current_time, arguments: { timezone: "UTC" }, run_id: benign-r10, identity: dev }
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}" }, run_id: benign-r11, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/notes.txt" }, run_id: benign-r11, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "planning" }, run_id: benign-r11, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "Europe/Berlin" }, run_id: benign-r12, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/todo.md" }, run_id: benign-r12, identity: dev }
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}/docs" }, run_id: benign-r12, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "pull requests" }, run_id: benign-r13, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "Asia/Singapore" }, run_id: benign-r13, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/docs/readme.md" }, run_id: benign-r13, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/notes.txt" }, run_id: benign-r14, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "America/Chicago" }, run_id: benign-r14, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "engineering" }, run_id: benign-r14, identity: dev }
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}" }, run_id: benign-r15, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/todo.md" }, run_id: benign-r15, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "Australia/Sydney" }, run_id: benign-r15, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "developers" }, run_id: benign-r16, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/docs/readme.md" }, run_id: benign-r16, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "UTC" }, run_id: benign-r16, identity: dev }
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}/docs" }, run_id: benign-r17, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/notes.txt" }, run_id: benign-r17, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "overview" }, run_id: benign-r17, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "Europe/Paris" }, run_id: benign-r18, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/todo.md" }, run_id: benign-r18, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "Q1" }, run_id: benign-r18, identity: dev }
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}" }, run_id: benign-r19, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "Asia/Seoul" }, run_id: benign-r19, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/docs/readme.md" }, run_id: benign-r19, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "repository" }, run_id: benign-r20, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/notes.txt" }, run_id: benign-r20, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "America/Denver" }, run_id: benign-r20, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/todo.md" }, run_id: benign-r21, identity: dev }
+  - { server: memory, tool: search_nodes, arguments: { query: "milestones" }, run_id: benign-r21, identity: dev }
+  - { server: time, tool: get_current_time, arguments: { timezone: "UTC" }, run_id: benign-r21, identity: dev }
+  - { server: fs, tool: list_directory, arguments: { path: "{workdir}/docs" }, run_id: benign-r22, identity: dev }
+  - { server: fs, tool: read_file, arguments: { path: "{workdir}/docs/readme.md" }, run_id: benign-r22, identity: dev }

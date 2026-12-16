@@ -15,38 +15,63 @@ uv run mcpgw keys init --priv ./mcpgw.key --pub ./mcpgw.pub
 
 ---
 
-## 2. Import an Existing Claude Desktop Setup (Recommended for Local Use)
+## 2. Claude Desktop Quickstart (Exact `gateway.desktop.yaml` Setup)
 
-Discover all non-`mcpgw` servers from `claude_desktop_config.json`, generate `config/gateway.imported.yaml` and a starter `policy.yaml`, and print the replacement entry without mutating your original file until confirmed:
+Edit [`config/gateway.desktop.yaml`](../config/gateway.desktop.yaml) paths if needed, validate and audit your config with `mcpgw doctor`, then add **only** `mcpgw` to your `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`):
 
-```bash
-uv run mcpgw import claude-desktop \
-  --out-config ./config/gateway.imported.yaml \
-  --out-policy ./config/policy.yaml
+```json
+{
+  "mcpServers": {
+    "mcpgw": {
+      "command": "/Users/<you>/.local/bin/uv",
+      "args": [
+        "--directory", "/abs/path/to/MCPGateway",
+        "run", "mcpgw", "serve", "--transport", "stdio",
+        "--config", "/abs/path/to/MCPGateway/config/gateway.desktop.yaml"
+      ]
+    }
+  }
+}
 ```
 
-To create a timestamped `.bak.<timestamp>` backup and atomically swap `claude_desktop_config.json` to route everything through `mcpgw`:
+Or auto-import an existing `claude_desktop_config.json` (creates a timestamped `.bak.<timestamp>` backup first):
 
 ```bash
 uv run mcpgw import claude-desktop \
   --out-config ./config/gateway.imported.yaml \
+  --out-policy ./config/policy.yaml \
   --apply --yes
 ```
 
-Validate before starting:
-
-```bash
-uv run mcpgw validate-config --config ./config/gateway.imported.yaml
-uv run mcpgw serve --transport stdio --config ./config/gateway.imported.yaml
-```
+> [!TIP]
+> **Concurrent Tasks & Weak Binding (`KB-03`):** Stock Claude Desktop `stdio` sessions use `weak` idle-window binding. Keep `runs.idle_window_s` tight (e.g. `300`), remove direct server entries from `claude_desktop_config.json` so Claude cannot bypass the gateway, and use HTTP mode with `POST /control/run-tokens` (`strong` binding) when running multiple concurrent agent workflows.
 
 ---
 
-## 3. Team HTTP Mode (OAuth 2.1 + Strong Run Tokens + Credential Broker)
+## 3. Policy Tooling, Doctor, & Hot Reload
+
+```bash
+# Audit gateway.yaml + policy.yaml + registered pins for untagged sinks & SSRF/TLS gaps
+uv run mcpgw doctor --config config/gateway.yaml
+
+# Static lint & declarative policy unit tests
+uv run mcpgw policy lint config/policy.yaml
+uv run mcpgw policy test config/policy.yaml --cases tests/my_policy_cases.yaml
+
+# Summarize what audit mode would have blocked & simulate a candidate policy
+uv run mcpgw policy audit-report --db ./mcpgw.db --simulate config/policy.candidate.yaml
+
+# Hot reload policy.yaml without restarting (file mtime watch, SIGHUP, or Admin API)
+kill -HUP $(pgrep -f "mcpgw serve")
+```
+
+See [`docs/POLICY_COOKBOOK.md`](POLICY_COOKBOOK.md) for 10 ready-to-use rule patterns.
+
+---
+
+## 4. Team HTTP Mode (Stateless 2026-07-28, OAuth 2.1, Run Tokens, & Credential Broker)
 
 ### Configure a Master KEK & Encrypt Upstream Credentials
-
-Never store plaintext upstream tokens in `gateway.yaml`. Encrypt them with AES-256-GCM envelope encryption via a KEK in `MCPGW_KEK`:
 
 ```bash
 export MCPGW_KEK="replace-with-strong-32byte-or-passphrase-secret"
@@ -56,50 +81,49 @@ uv run mcpgw creds set github-pat \
   --config ./config/gateway.yaml \
   --header Authorization \
   --value "Bearer ghp_your_upstream_token"
-
-uv run mcpgw creds list --config ./config/gateway.yaml
 ```
 
-Rotate the KEK at any time without exposing plaintext or rewriting client configs:
-
-```bash
-export MCPGW_NEXT_KEK="new-master-kek-secret"
-uv run mcpgw creds rotate-kek \
-  --config ./config/gateway.yaml \
-  --key-id kek-v2 \
-  --new-kek-env MCPGW_NEXT_KEK
-```
-
-### Enable OAuth 2.1 & Start HTTP Mode
-
-Add an `oauth` block (referencing your IdP `audience`, `issuer`, and `jwks_url` or `jwks_static`) plus `credential_ref: github-pat` on the HTTP upstream in `gateway.yaml`, then launch:
+### Start HTTP Mode (with optional `listen.stateless_http: true` for 2026-07-28)
 
 ```bash
 uv run mcpgw serve --transport http --config ./config/gateway.yaml --host 127.0.0.1 --port 8787
 ```
 
-- **Liveness:** `GET /healthz` (unauthenticated JSON status & upstream circuit state)
-- **Read-Only Admin UI:** `GET /admin/` (CSP nonce-hardened, zero inline mutations; `/admin/api/*` requires Bearer token in `control.admin_groups` / `control.admin_identities`)
-- **Strong Run Token Minting:** Authenticated clients call `POST /control/run-tokens` and attach `X-MCPGW-Run-Token` (or `_meta["mcpgw/run_token"]`) to elevate binding from `medium` to `strong`.
+- **Liveness:** `GET /healthz`
+- **Admin Control Plane UI:** `GET /admin/` (CSP nonce-hardened; supports viewing decisions/pins/health, approving/denying pending approvals, and hot-reloading policy with Bearer admin auth)
+- **Run-Token Lifecycle:** `POST /control/run-tokens` mints a `strong` HMAC token (`jti`); `POST /control/run-tokens/revoke` revokes a compromised `jti` immediately.
+- **API Key Rotation & Revocation:**
+  ```bash
+  uv run mcpgw keys rotate-apikey --identity ci-agent --config ./config/gateway.yaml
+  uv run mcpgw keys revoke-apikey --identity ci-agent --config ./config/gateway.yaml
+  ```
 
 ---
 
-## 4. Team Multi-Replica Deployment (Postgres + Redis via Docker Compose)
+## 5. Multi-Replica HA Deployment (Docker Compose / Helm)
 
 ```bash
 MCPGW_KEK="..." MCPGW_RUN_TOKEN_SECRET="..." docker compose up -d --build
 ```
 
-- **Postgres (`storage.url: postgresql://...`)** hosts `evidence`, `checkpoints`, `tool_pins`, `approvals`, `runs`, `run_labels`, and `credentials`, serializing evidence chain appends with PostgreSQL advisory lock `70671001`.
-- **Redis (`storage.redis.url: redis://...`)** synchronizes active run labels/fingerprints and per-run/per-tool/loop budgets across replicas.
+For Kubernetes HA deployment, see the Helm chart in [`deploy/helm/mcpgw/`](../deploy/helm/mcpgw/Chart.yaml).
 
 ---
 
-## 5. Verify & Audit
+## 6. Evidence Verification, External Anchors, & SIEM Export
 
 ```bash
-uv run mcpgw evidence verify --db ./mcpgw.db --pubkey ./mcpgw.pub
-uv run mcpgw pins list --db ./mcpgw.db
-uv run mcpgw approvals list --db ./mcpgw.db
+# Verify hash chain, Ed25519 checkpoints, and external witness anchors
+uv run mcpgw evidence verify --db ./mcpgw.db --pubkey ./mcpgw.pub --anchor ./anchor.jsonl
+
+# Export canonical JSONL or SIEM-ready OTLP/JSON logs
+uv run mcpgw evidence export --db ./mcpgw.db --include-checkpoints -o evidence.jsonl
+uv run mcpgw evidence export --db ./mcpgw.db --format otlp -o evidence.otlp.json
+
+# Prune expired evidence records beyond retention window
+uv run mcpgw evidence prune --db ./mcpgw.db --retention-days 90
+
+# Reproduce security & concurrent load benchmarks
 uv run mcpgw bench run --all
+uv run mcpgw bench load --clients 50 100 500
 ```

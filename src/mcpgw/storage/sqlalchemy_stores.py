@@ -112,6 +112,15 @@ _RUN_LABELS = Table(
     Column("created_at", String, nullable=False),
 )
 
+_RUN_FRAGMENTS = Table(
+    "run_fragments",
+    _SA_META,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("run_id", String, ForeignKey("runs.run_id", ondelete="CASCADE"), nullable=False),
+    Column("fragment_json", Text, nullable=False),
+    Column("created_at", String, nullable=False),
+)
+
 _APPROVALS = Table(
     "approvals",
     _SA_META,
@@ -1282,4 +1291,89 @@ class SqlAlchemyRunStore:
             run_id,
             ttl_s=ttl_s,
             now=now,
+        )
+
+    def record_egress_fragment_sync(
+        self,
+        run_id: str,
+        fragment_json: str,
+        *,
+        max_calls: int = 8,
+        max_chars: int = 4096,
+        now: float | None = None,
+    ) -> None:
+        if not fragment_json:
+            return
+        now_iso = datetime.fromtimestamp(time.time() if now is None else now, tz=UTC).isoformat()
+        with self._engine.begin() as conn:
+            exists = conn.execute(select(_RUNS.c.run_id).where(_RUNS.c.run_id == run_id)).fetchone()
+            if exists is None:
+                conn.execute(
+                    _RUNS.insert().values(
+                        run_id=run_id,
+                        identity="unknown",
+                        binding="weak",
+                        started_at=now_iso,
+                        last_seen=now_iso,
+                        call_count=0,
+                    )
+                )
+            conn.execute(
+                _RUN_FRAGMENTS.insert().values(
+                    run_id=run_id,
+                    fragment_json=fragment_json[:max_chars],
+                    created_at=now_iso,
+                )
+            )
+            keep_ids = [
+                int(r.id)
+                for r in conn.execute(
+                    select(_RUN_FRAGMENTS.c.id)
+                    .where(_RUN_FRAGMENTS.c.run_id == run_id)
+                    .order_by(_RUN_FRAGMENTS.c.id.desc())
+                    .limit(max(1, max_calls))
+                ).fetchall()
+            ]
+            if keep_ids:
+                conn.execute(
+                    delete(_RUN_FRAGMENTS).where(
+                        _RUN_FRAGMENTS.c.run_id == run_id,
+                        _RUN_FRAGMENTS.c.id.notin_(keep_ids),
+                    )
+                )
+
+    async def record_egress_fragment(
+        self,
+        run_id: str,
+        fragment_json: str,
+        *,
+        max_calls: int = 8,
+        max_chars: int = 4096,
+        now: float | None = None,
+    ) -> None:
+        async with self._lock:
+            await asyncio.to_thread(
+                self.record_egress_fragment_sync,
+                run_id,
+                fragment_json,
+                max_calls=max_calls,
+                max_chars=max_chars,
+                now=now,
+            )
+
+    def get_egress_fragments_sync(self, run_id: str, *, max_calls: int = 8) -> list[str]:
+        with self._engine.begin() as conn:
+            rows = conn.execute(
+                select(_RUN_FRAGMENTS.c.fragment_json)
+                .where(_RUN_FRAGMENTS.c.run_id == run_id)
+                .order_by(_RUN_FRAGMENTS.c.id.desc())
+                .limit(max(1, max_calls))
+            ).fetchall()
+        return [str(r.fragment_json) for r in reversed(rows)]
+
+    async def get_egress_fragments(self, run_id: str, *, max_calls: int = 8) -> list[str]:
+        return await asyncio.to_thread(
+            self.get_egress_fragments_sync,
+            run_id,
+            max_calls=max_calls,
         )

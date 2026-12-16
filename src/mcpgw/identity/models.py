@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 
@@ -16,6 +16,7 @@ class RunContext:
     groups: frozenset[str]
     run_id: str | None
     binding: Literal["strong", "medium", "weak", "none"]
+    roles: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,11 @@ class IdentityRecord:
     groups: frozenset[str]
     auth_type: Literal["stdio_config", "api_key", "oauth_jwt"]
     key_hash_hex: str | None = None
+    roles: frozenset[str] = field(default_factory=frozenset)
+    key_id: str | None = None
+    secondary_key_hashes_hex: tuple[str, ...] = ()
+    expires_at: str | None = None
+    revoked: bool = False
 
 
 @dataclass(frozen=True)

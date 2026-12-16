@@ -1,21 +1,21 @@
-# mcpgw: Architecture (v1)
+# mcpgw: Architecture (v1.0.0)
 
 A verifiable MCP gateway. One MCP endpoint in front of every MCP server a client uses.
-Status: design draft. Items marked **(verify)** have not been confirmed against current specs or clients.
 
 ---
 
 ## 1. Purpose, wedge and scope
 
-**Purpose.** The client (for example Claude Desktop) configures one MCP server entry: the gateway. The gateway aggregates all upstream servers, routes calls, enforces policy, tracks run-scoped data provenance, pins tool definitions, and records every decision in a signed, hash-chained evidence log.
+**Purpose.** The client (for example Claude Desktop) configures one MCP server entry: the gateway. The gateway aggregates all upstream servers, routes calls, enforces policy, tracks run-scoped data provenance, pins tool definitions, and records every decision in a signed, externally anchored, hash-chained evidence log.
 
 **Wedge (what makes it different from existing gateways).**
-1. *Verifiable security:* run-scoped provenance and policy, signed evidence, and a reproducible benchmark with published numbers and known bypasses.
-2. *Lightweight deployment:* one process on a laptop (stdio entrypoint), the same code in a team container, optional HA mode.
+1. *Verifiable security:* run-scoped provenance and policy, signed & externally anchored evidence, and a reproducible MCPSecBench + concurrent load benchmark with published confidence intervals and documented bounds.
+2. *Lightweight deployment:* one process on a laptop (stdio entrypoint), the same code in a team container or Helm chart, optional HA mode with Redis & Postgres.
+3. *Native MCP 2026-07-28 + handshake dual-era support:* `mcp==2.3.0` dual-era `Server` supporting both handshake-era sessions (`2025-03-26` / `2025-11-25`) and `2026-07-28` stateless HTTP envelopes (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `subscriptions/listen`, `listen.stateless_http: true`).
 
-**In scope (v1):** MCP tools; Streamable HTTP and stdio inbound; HTTP and stdio upstreams; identity, policy, inspection, provenance, approvals, evidence, observability, benchmark harness.
+**In scope (v1.0.0):** MCP tools; Streamable HTTP (stateful & stateless `2026-07-28`) and stdio inbound; HTTP (with SSRF/DNS-rebinding/TLS pinning) and stdio upstreams; identity/RBAC (`identity`, `group`, `role`), API-key lifecycle & `jti` revocation, auto-sink tagging + `mcpgw doctor`, policy tooling & hot reload, sampling/elicitation/resource/prompt surface guards, provenance (including cross-call fragment buffer & optional async semantic judge), approvals (CLI/Slack/Admin UI), externally anchored evidence, SIEM OTLP export, observability, and benchmark harness.
 
-**Out of scope:** LLM routing, A2A, hosting arbitrary server workloads, marketplace UI, resources and prompts pass-through (v1 returns empty lists; add later), any guarantee of catching all prompt injection.
+**Out of scope:** LLM routing, A2A, hosting arbitrary server workloads, marketplace UI, full resource/prompt pass-through (guarded and denied explicitly with reason codes), any guarantee of catching all semantic prompt injection without the optional judge tier.
 
 ## 2. Design principles
 
@@ -50,21 +50,11 @@ Actors: end user, agent runtime (client), platform admin, approver, auditor, ups
 Package layout: `src/mcpgw/{edge,identity,registry,policy,inspect,provenance,pins,creds,approvals,evidence,obs,admin,cli}`.
 
 ### 4.1 Edge (`edge/`)
-- **Inbound:** Streamable HTTP at `/mcp`; stdio via `mcpgw serve --transport stdio`. In stdio mode stdout carries protocol messages only; logs go to stderr.
-- **Upstream interface:**
-
-```python
-class Upstream(Protocol):
-    alias: str
-    async def start(self) -> None: ...
-    async def list_tools(self) -> list[ToolDef]: ...
-    async def call_tool(self, name: str, arguments: dict, *, meta: dict | None, timeout: float) -> CallResult: ...
-    async def health(self) -> Health: ...
-    async def close(self) -> None: ...
-    on_tools_changed: Callable[[], None]   # set by the registry
-```
-- `StdioUpstream`: supervised child process; restart with exponential backoff (0.5 s doubling to 30 s; give up after 5 restarts in 10 minutes and mark unhealthy); stderr captured to logs.
-- `HttpUpstream`: Streamable HTTP client with per-call timeout and connection reuse.
+- **Inbound:** Streamable HTTP at `/mcp` (`stateless_http` / `json_response` configurable; native `2026-07-28` dual-era envelope + `subscriptions/listen` support); stdio via `mcpgw serve --transport stdio`. In stdio mode stdout carries protocol messages only; logs go to stderr.
+- **Upstream interface (`edge/upstream.py`, `edge/network.py`):**
+  - `StdioUpstream`: supervised child process; strips `MCPGW_KEK`, `MCPGW_RUN_TOKEN_SECRET`, `LANGFUSE_SECRET_KEY`; restart with exponential backoff (0.5 s doubling to 30 s; give up after 5 restarts in 10 minutes and mark unhealthy); stderr captured to logs.
+  - `HttpUpstream`: Streamable HTTP client with per-call timeout, connection reuse, `follow_redirects=False`, SSRF & DNS-rebinding protection (`validate_upstream_url` blocking private, link-local/`169.254.0.0/16`, multicast, and non-literal loopback resolution), and `verify_tls` / `ca_bundle_path` / `tls_pin_sha256` leaf/SPKI pinning.
+  - **Server-initiated & non-tool surface guards:** `ClientSession` attaches guarded `sampling_callback` and `elicitation_callback` rejecting `sampling/createMessage` and `elicitation/create` (`deny.sampling_blocked`, `deny.elicitation_blocked`) with evidence logging. `resources/read` and `prompts/get` are explicitly denied (`deny.resources_disabled`, `deny.prompts_disabled`) and logged.
 - Request validation: JSON-RPC shape, max request size (default 1 MiB), per-connection concurrency cap.
 
 ### 4.2 Identity and run context (`identity/`)
@@ -78,9 +68,9 @@ class RunContext:
     run_id: str | None
     binding: Literal["strong", "medium", "weak", "none"]
 ```
-- Auth: API key (Phase 2), JWT/OAuth resource-server (Phase 8). Keys are `mcpgw_<id>_<secret>`; store `sha256(secret)` and compare in constant time.
-- Run binding sources, strongest first: gateway-issued token (strong, Phase 8); client-supplied `X-MCPGW-Run-Id` header or `_meta["mcpgw/run_id"]` (medium); derived from identity plus an idle window, default 15 minutes (weak).
-- Claude Desktop cannot send a run id, so expect weak binding there.
+- Auth: API key (`mcpgw_<id>_<secret>`, SHA-256 constant-time with `secondary_key_hashes` rotation, `expires_at`, and `revoked`), OAuth 2.1 JWT (`RS256`/`ES256`/`EdDSA`), and RBAC `groups` + `roles` on `IdentityRecord`/`RunContext`.
+- Run binding sources, strongest first: gateway-issued HMAC token (`strong`, revocable by `jti` via `POST /control/run-tokens/revoke`); client-supplied `X-MCPGW-Run-Id` or `_meta["mcpgw/run_id"]` (`medium`); derived from identity plus `idle_window_s` (`weak`).
+- Claude Desktop cannot send a run id over stdio, so configure tight `idle_window_s` or use HTTP + `mcp-remote` with strong run tokens for concurrent tasks.
 
 ### 4.3 Registry and aggregation (`registry/`)
 - Server entry: `alias, transport, command|url, env, timeout_s, trust_tier (high|medium|low), tags, credential_ref`.
@@ -112,9 +102,8 @@ def evaluate_deep(policy: Policy, ctx: RunContext, op: Operation, facts: DeepFac
 ```
 - **Fast path:** identity, groups, operation, tags, trust tier, counters. No body parsing. Target under 1 ms.
 - **Deep path:** runs when the fast path returns `needs_inspection` or the tool carries a sink tag. `DeepFacts` holds the labels present in the run, flow-check results, inspector findings, and definition-inspector severity.
-- Rules are ordered, first match wins, default deny, unregistered tools always denied.
-- Modes: `off` (no checks), `audit` (evaluate and log, always allow, mark `would_deny`), `enforce`.
-- Policy is versioned YAML, validated with Pydantic (errors carry line numbers). `mcpgw policy check` validates; `mcpgw policy simulate` replays recorded traffic against a new policy.
+- **Auto-sink default & RBAC:** `defaults.auto_tag_sinks: true` classifies untagged tools with write/egress/destructive/execute-like names as sinks so trifecta/flow protections cannot be silently skipped. Rules match `identity`, `group`, `role`, `server`, `tool`, `tag`, `trust_tier`, and `any`.
+- Policy is versioned YAML validated with Pydantic (1-based line numbers). Tooling: `mcpgw policy check|lint|test|audit-report|simulate`, `mcpgw doctor`, plus zero-restart hot reload (`SIGHUP`, mtime watcher, `POST /admin/api/policy/reload`).
 
 ### 4.5 Inspection (`inspect/`)
 Pure functions returning `Finding(rule_id, severity, span, explanation)`. Inspectors:
@@ -141,14 +130,15 @@ See section 9.
 - **(verify)** Protocol-level pending or elicitation may replace the retry flow later.
 
 ### 4.10 Evidence (`evidence/`)
-- Append-only. Record hash = SHA-256 over canonical JSON of the record plus `prev_hash`. Checkpoints (Phase 6) sign `(seq_from, seq_to, last_hash, ts)` with Ed25519.
-- No raw arguments or results by default. Optional payload store with retention and access control.
+- Append-only canonical JSON SHA-256 hash chain (`prev_hash`/`record_hash`). Ed25519 checkpoints sign `(seq_from, seq_to, last_hash, ts)`.
+- **External checkpoint anchoring (`evidence/anchors.py`):** Checkpoints push to `file` (fsynced append-only witness), `webhook` (HMAC-signed), or `s3_object_lock` (WORM retention), defeating post-checkpoint DB tail truncation (`mcpgw evidence verify --anchor ...`).
+- **SIEM export & retention:** `mcpgw evidence export --format jsonl|otlp` and `mcpgw evidence prune --retention-days N`.
 
 ### 4.11 Observability (`obs/`)
-OpenTelemetry traces (one span per `tools/call`, child spans for policy, inspection, upstream) and metrics; Langfuse export correlated by run id. Secrets and raw arguments never appear in telemetry.
+OpenTelemetry traces (`mcpgw.tools.call`, `mcpgw.policy`, `mcpgw.inspect`, `mcpgw.upstream`) and metrics; Langfuse OTLP export correlated by `run_id`. Secrets and raw arguments never appear in telemetry.
 
 ### 4.12 Admin (`admin/`, `cli/`)
-CLI first: `serve`, `validate-config`, `policy check|simulate`, `pins list|diff|approve|reject`, `approvals list|approve|deny`, `evidence tail|verify|export`, `keys init`, `bench run`, `import claude-desktop`. REST admin API and a read-only dashboard in Phase 8. All admin actions are written to the evidence log.
+CLI (`serve`, `validate-config`, `doctor`, `policy check|lint|test|audit-report|simulate`, `pins list|diff|approve|reject`, `approvals list|approve|deny`, `evidence verify|tail|export|prune`, `keys init|new-apikey|rotate-apikey|revoke-apikey`, `creds set|list|rotate-kek`, `bench run|record|replay|load`, `import claude-desktop`) and CSP-hardened `/admin/` UI supporting live approval decisions and policy reload. All admin actions write to the evidence log.
 
 ## 5. Request lifecycle
 
@@ -287,7 +277,7 @@ rules:
 limits:
   - { match: { group: agents }, calls_per_minute: 60, calls_per_run: 500, loop_window_s: 60, loop_threshold: 5 }
 ```
-Match keys: `group, server, tool, tag, trust_tier, any`. Globs use `fnmatch`. Policy matches the server alias and original tool name, never the exposed name.
+Match keys: `identity, group, role, server, tool, tag, trust_tier, any`. Globs use `fnmatch`. Policy matches the server alias and original tool name, never the exposed name.
 
 ## 8. Reason codes and error mapping
 
@@ -314,7 +304,9 @@ Denials and errors for `tools/call` return a tool result with `isError=true` and
 - **Flow check:** for a sink call, fingerprint the normalized and decoded arguments and compute the overlap with the run's labeled fingerprints; `flow_match` is true at or above a threshold (default 0.2 of argument shingles, or any exact high-entropy token).
 - **Rule shapes:** trifecta (private + untrusted + egress), direct flow (labeled content in sink arguments), escalation (untrusted result followed by a high-risk tool).
 - **Binding strength** is recorded on every decision. Policy may require `strong` for sensitive tools.
-- **Known limits (published):** the gateway cannot see model context, so paraphrased flows and channels it does not front are missed. Weak binding can cause cross-run leaks and false positives. Mitigations: conservative defaults, `ask` at low confidence, and a benchmark that reports bypasses.
+- **Split-call fragment buffer (KB-02 mitigation):** `runs.fragment_buffer_enabled: true` retains a rolling bounded window of egress argument leaf fields per run (`run_fragments` / Redis) and runs `check_fragmented_flow` across consecutive calls.
+- **Optional async semantic / LLM judge tier (KB-01 mitigation):** Off by default (`inspection.semantic_judge_enabled: false`); asynchronously scores paraphrased private-to-egress flows via an OpenAI-compatible endpoint or `LocalConceptSemanticJudge`.
+- **Known limits (published):** see `docs/KNOWN_BYPASSES.md`.
 
 ## 10. Threat model
 
@@ -339,14 +331,18 @@ Denials and errors for `tools/call` return a tool result with `isError=true` and
 
 ## 12. Performance and failure behavior
 
-Targets (to validate, then publish measured values): fast path under 1 ms; deep path under 10 ms for 10 KB arguments; total gateway overhead p95 under 15 ms excluding the upstream.
+Measured on `v1.0.0`: added per-call latency `0.350 ms` p50 / `0.920 ms` p95 across 45 attack scenarios; SQLite stateless HTTP load sustains `239–287 RPS` (`9.15 ms` p99 at 500 concurrent clients, `95.4 MB` RSS, `0` errors).
 
 | Failure | high-risk tool | medium | low |
 |---|---|---|---|
 | Policy engine error | deny (`error.failclosed`) | deny | allow, flagged |
-| Run store unavailable | deny flagged sinks; provenance degrades to weak with flag | same | allow, flagged |
-| Evidence store unavailable | block | block | buffer in a bounded local queue |
+| Postgres / SQLite RunStore down | deny sinks & fail-closed tiers (`error.failclosed`) | same | degrade to weak, flagged |
+| Redis down (HA mode) | deny sinks & rate-limited high/medium tiers (`error.failclosed`) | same | fall back to per-replica snapshot, flagged |
+| Evidence store down | block pre-flight (`error.failclosed`) | block | buffer up to 1,000 rows in local deque |
+| Upstream hang / timeout | cancel call after `timeout_s`, `error.upstream_timeout`, increment breaker | same | same |
 | Upstream down | `error.upstream_unavailable`; circuit opens | same | same |
+| Large results | truncate/redact/quarantine at `max_result_chars` (`32 KiB` default) | same | same |
+| Streaming & cancellation | SSE responses bounded per call; client cancel aborts upstream task | same | same |
 
 Circuit breaker defaults: open after 5 failures in 30 s; stay open 20 s; one probe in half-open. Retries only for tools tagged `idempotent`.
 

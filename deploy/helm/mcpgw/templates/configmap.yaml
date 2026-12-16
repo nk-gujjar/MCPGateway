@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-mcpgw-config
+data:
+  gateway.yaml: |
+    version: 1
+    mode: {{ .Values.gateway.mode }}
+    listen:
+      host: 0.0.0.0
+      port: 8787
+      stateless_http: {{ .Values.gateway.statelessHttp }}
+    storage:
+      url: {{ .Values.gateway.postgresUrl | quote }}
+      redis:
+        url: {{ .Values.gateway.redisUrl | quote }}
+    policy_file: /etc/mcpgw/policy.yaml
+    pins:
+      first_seen: hold
+      quarantine_severity: high
+    runs:
+      fragment_buffer_enabled: true
+  policy.yaml: |
+    version: 1
+    defaults:
+      decision: deny
+      auto_tag_sinks: true
+      max_result_chars: 32768
+    labels:
+      - match: { trust_tier: low }
+        add: [untrusted]
+    rules:
+      - id: block-poisoned-definitions
+        match: { any: true }
+        when: { definition_severity_gte: high }
+        decision: deny
+      - id: block-trifecta
+        match: { tag: egress }
+        when: { labels_all: [private, untrusted] }
+        decision: deny
+      - id: ask-direct-flow
+        match: { tag: egress }
+        when: { flow_match: true }
+        decision: ask

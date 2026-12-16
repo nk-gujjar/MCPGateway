@@ -27,7 +27,7 @@ REAL_SECRET_PATTERNS = [
 
 
 def test_package_and_cli_validate_missing(tmp_path: Path) -> None:
-    assert mcpgw.__version__ == "0.0.1"
+    assert mcpgw.__version__ == "1.0.0"
     exit_code = cli_main(["validate-config", "--config", str(tmp_path / "missing.yaml")])
     assert exit_code == 1
 

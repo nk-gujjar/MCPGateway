@@ -186,6 +186,26 @@ def run_cli_bench(argv_ns: Any) -> int:
             return 1
         return 0
 
+    if sub == "load":
+        from bench.load import DEFAULT_LOAD_JSON, run_load_benchmark
+
+        out_json = argv_ns.out_json if argv_ns.out_json is not None else DEFAULT_LOAD_JSON
+        report = asyncio.run(
+            run_load_benchmark(
+                client_counts=argv_ns.clients,
+                calls_per_client=argv_ns.calls_per_client,
+                out_json=out_json,
+            )
+        )
+        for sw in report["sweeps"]:
+            print(
+                f"[{sw['backend']}] clients={sw['concurrent_clients']} "
+                f"rps={sw['throughput_rps']:.1f} p95={sw['p95_ms']:.2f}ms "
+                f"p99={sw['p99_ms']:.2f}ms rss={sw['process_rss_mb']:.1f}MB "
+                f"errors={sw['errors']}"
+            )
+        return 0
+
     print("Unknown bench subcommand", file=sys.stderr)
     return 2
 

@@ -122,7 +122,9 @@ class Counters:
 class PolicyMatch:
     """Match criteria for a policy, label, or rate-limit rule."""
 
+    identity: str | None = None
     group: str | None = None
+    role: str | None = None
     server: str | None = None
     tool: str | None = None
     tag: str | None = None
@@ -207,3 +209,4 @@ class Policy:
     rules: tuple[PolicyRule, ...] = ()
     limits: tuple[LimitRule, ...] = ()
     max_result_chars: int | None = None
+    auto_tag_sinks: bool = True

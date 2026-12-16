@@ -1,0 +1,91 @@
+{
+  "generated_at": "2026-12-16T10:55:14.879704+00:00",
+  "mcpgw_version": "1.0.0",
+  "protocol": "MCP 2026-07-28 stateless HTTP + Bearer auth + enforce policy + evidence",
+  "sweeps": [
+    {
+      "backend": "sqlite",
+      "concurrent_clients": 50,
+      "calls_per_client": 4,
+      "total_requests": 200,
+      "errors": 0,
+      "wall_seconds": 0.8366,
+      "throughput_rps": 239.07,
+      "p50_ms": 3.402,
+      "p95_ms": 7.284,
+      "p99_ms": 15.442,
+      "peak_heap_mb": 0.45,
+      "process_rss_mb": 95.44
+    },
+    {
+      "backend": "sqlite",
+      "concurrent_clients": 100,
+      "calls_per_client": 4,
+      "total_requests": 400,
+      "errors": 0,
+      "wall_seconds": 1.8908,
+      "throughput_rps": 211.55,
+      "p50_ms": 3.49,
+      "p95_ms": 8.565,
+      "p99_ms": 16.627,
+      "peak_heap_mb": 0.57,
+      "process_rss_mb": 95.44
+    },
+    {
+      "backend": "sqlite",
+      "concurrent_clients": 500,
+      "calls_per_client": 4,
+      "total_requests": 2000,
+      "errors": 0,
+      "wall_seconds": 6.9631,
+      "throughput_rps": 287.23,
+      "p50_ms": 3.042,
+      "p95_ms": 5.126,
+      "p99_ms": 9.155,
+      "peak_heap_mb": 1.84,
+      "process_rss_mb": 95.44
+    },
+    {
+      "backend": "ha-memory",
+      "concurrent_clients": 50,
+      "calls_per_client": 4,
+      "total_requests": 200,
+      "errors": 0,
+      "wall_seconds": 1.2307,
+      "throughput_rps": 162.52,
+      "p50_ms": 317.152,
+      "p95_ms": 359.846,
+      "p99_ms": 380.625,
+      "peak_heap_mb": 3.55,
+      "process_rss_mb": 95.44
+    },
+    {
+      "backend": "ha-memory",
+      "concurrent_clients": 100,
+      "calls_per_client": 4,
+      "total_requests": 400,
+      "errors": 0,
+      "wall_seconds": 2.3283,
+      "throughput_rps": 171.8,
+      "p50_ms": 576.326,
+      "p95_ms": 703.463,
+      "p99_ms": 727.073,
+      "peak_heap_mb": 7.93,
+      "process_rss_mb": 101.66
+    },
+    {
+      "backend": "ha-memory",
+      "concurrent_clients": 500,
+      "calls_per_client": 4,
+      "total_requests": 2000,
+      "errors": 0,
+      "wall_seconds": 11.4267,
+      "throughput_rps": 175.03,
+      "p50_ms": 2827.263,
+      "p95_ms": 3351.773,
+      "p99_ms": 3711.854,
+      "peak_heap_mb": 36.38,
+      "process_rss_mb": 148.08
+    }
+  ]
+}

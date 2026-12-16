@@ -8,6 +8,7 @@ import re
 import secrets
 import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from mcpgw.identity.models import IdentityRecord, RunContext
@@ -86,22 +87,32 @@ class Authenticator:
         for entry in identities:
             auth = entry.auth
             groups = frozenset(entry.groups)
+            roles = frozenset(getattr(entry, "roles", ()) or ())
             if auth.type == "stdio_config":
                 if self._stdio_identity is not None:
                     raise ValueError("At most one identity may use auth.type='stdio_config'")
                 self._stdio_identity = IdentityRecord(
                     id=entry.id,
                     groups=groups,
+                    roles=roles,
                     auth_type="stdio_config",
                 )
             elif auth.type == "api_key":
                 if entry.id in self._api_keys:
                     raise ValueError(f"Duplicate api_key identity id: '{entry.id}'")
+                sec_hashes = tuple(
+                    normalize_key_hash(h) for h in (getattr(auth, "secondary_key_hashes", ()) or ())
+                )
                 self._api_keys[entry.id] = IdentityRecord(
                     id=entry.id,
                     groups=groups,
+                    roles=roles,
                     auth_type="api_key",
                     key_hash_hex=normalize_key_hash(auth.key_hash),
+                    key_id=getattr(auth, "key_id", None),
+                    secondary_key_hashes_hex=sec_hashes,
+                    expires_at=getattr(auth, "expires_at", None),
+                    revoked=bool(getattr(auth, "revoked", False)),
                 )
 
     @property
@@ -125,7 +136,12 @@ class Authenticator:
             return self._stdio_identity
         return IdentityRecord(id="anonymous", groups=frozenset(), auth_type="stdio_config")
 
-    def authenticate_bearer(self, authorization_header: str | None) -> IdentityRecord | None:
+    def authenticate_bearer(
+        self,
+        authorization_header: str | None,
+        *,
+        now: datetime | None = None,
+    ) -> IdentityRecord | None:
         """Authenticate an HTTP ``Authorization: Bearer mcpgw_<id>_<secret>`` header."""
         if not authorization_header:
             return None
@@ -143,8 +159,23 @@ class Authenticator:
             hashlib.sha256(secret.encode("utf-8")).hexdigest()
             return None
         computed_hex = hashlib.sha256(secret.encode("utf-8")).hexdigest()
-        if not hmac.compare_digest(computed_hex, record.key_hash_hex):
+        candidate_hashes = (record.key_hash_hex, *record.secondary_key_hashes_hex)
+        matched = False
+        for candidate in candidate_hashes:
+            if hmac.compare_digest(computed_hex, candidate):
+                matched = True
+        if not matched or record.revoked:
             return None
+        if record.expires_at is not None:
+            try:
+                exp_dt = datetime.fromisoformat(record.expires_at)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=UTC)
+                cur_dt = now if now is not None else datetime.now(tz=UTC)
+                if exp_dt <= cur_dt:
+                    return None
+            except ValueError:
+                return None
         return record
 
     async def authenticate_bearer_async(
@@ -168,6 +199,7 @@ def build_run_context(
     identity: IdentityRecord | str,
     *,
     groups: frozenset[str] | None = None,
+    roles: frozenset[str] | None = None,
     request_id: str | None = None,
     trace_id: str | None = None,
     run_id: str | None = None,
@@ -177,15 +209,18 @@ def build_run_context(
     if isinstance(identity, IdentityRecord):
         ident_id = identity.id
         ident_groups = identity.groups if groups is None else groups
+        ident_roles = identity.roles if roles is None else roles
     else:
         ident_id = identity
         ident_groups = groups if groups is not None else frozenset()
+        ident_roles = roles if roles is not None else frozenset()
 
     return RunContext(
         request_id=request_id or uuid.uuid4().hex,
         trace_id=trace_id or uuid.uuid4().hex,
         identity=ident_id,
         groups=ident_groups,
+        roles=ident_roles,
         run_id=run_id,
         binding=binding,
     )
