@@ -1,5 +1,15 @@
 """Append-only SHA-256 hash-chained evidence log and Ed25519 checkpoint signing."""
 
+from mcpgw.evidence.anchors import (
+    AnchorRecord,
+    CheckpointAnchor,
+    FileAppendAnchor,
+    S3ObjectLockAnchor,
+    WebhookAnchor,
+    build_checkpoint_anchors,
+    load_anchor_records_from_file,
+    verify_against_anchors,
+)
 from mcpgw.evidence.canonical import (
     EVIDENCE_SCHEMA_VERSION,
     GENESIS_HASH,
@@ -27,15 +37,21 @@ from mcpgw.evidence.store import (
 )
 
 __all__ = [
+    "AnchorRecord",
+    "CheckpointAnchor",
     "CheckpointRow",
     "EVIDENCE_SCHEMA_VERSION",
     "EvidenceInput",
     "EvidenceRow",
     "EvidenceStore",
+    "FileAppendAnchor",
     "GENESIS_HASH",
+    "S3ObjectLockAnchor",
     "SigningKey",
     "VerificationIssue",
     "VerificationResult",
+    "WebhookAnchor",
+    "build_checkpoint_anchors",
     "canonical_checkpoint_payload",
     "canonical_json",
     "compute_key_id",
@@ -43,7 +59,9 @@ __all__ = [
     "format_evidence_row",
     "generate_ed25519_keypair",
     "hash_arguments",
+    "load_anchor_records_from_file",
     "load_private_key",
     "load_public_keyring",
+    "verify_against_anchors",
     "verify_checkpoint_signature",
 ]

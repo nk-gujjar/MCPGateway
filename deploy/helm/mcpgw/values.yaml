@@ -1,0 +1,43 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/nk-gujjar/mcpgw
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8787
+
+gateway:
+  mode: enforce
+  statelessHttp: true
+  postgresUrl: "postgresql://mcpgw:CHANGE_ME@postgres:5432/mcpgw"
+  redisUrl: "redis://redis:6379/0"
+
+secrets:
+  existingSecret: ""
+  kek: ""
+  runTokenSecret: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 192Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 8787
+  initialDelaySeconds: 10
+  periodSeconds: 15
+
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: 8787
+  initialDelaySeconds: 5
+  periodSeconds: 10

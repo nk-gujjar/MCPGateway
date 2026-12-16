@@ -47,6 +47,14 @@ CREATE TABLE IF NOT EXISTS run_labels (
 );
 CREATE INDEX IF NOT EXISTS idx_run_labels_run_id
   ON run_labels (run_id);
+CREATE TABLE IF NOT EXISTS run_fragments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  fragment_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_run_fragments_run_id
+  ON run_fragments (run_id, id);
 """
 
 
@@ -401,3 +409,77 @@ class RunStore:
         """Async wrapper around :meth:`get_run_provenance_sync`."""
         async with self._lock:
             return self.get_run_provenance_sync(run_id, ttl_s=ttl_s, now=now)
+
+    def record_egress_fragment_sync(
+        self,
+        run_id: str,
+        fragment_json: str,
+        *,
+        max_calls: int = 8,
+        max_chars: int = 4096,
+        now: float | None = None,
+    ) -> None:
+        """Append a bounded egress argument fragment for cross-call detection."""
+        if not fragment_json:
+            return
+        now_iso = _iso_from_epoch(time.time() if now is None else now)
+        trimmed = fragment_json[:max_chars]
+        cur = self._conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        try:
+            exists = cur.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if exists is None:
+                cur.execute(
+                    "INSERT INTO runs (run_id, identity, binding, started_at, last_seen, "
+                    "call_count) VALUES (?, 'unknown', 'weak', ?, ?, 0)",
+                    (run_id, now_iso, now_iso),
+                )
+            cur.execute(
+                "INSERT INTO run_fragments (run_id, fragment_json, created_at) VALUES (?, ?, ?)",
+                (run_id, trimmed, now_iso),
+            )
+            cur.execute(
+                """
+                DELETE FROM run_fragments
+                WHERE run_id = ? AND id NOT IN (
+                  SELECT id FROM run_fragments WHERE run_id = ? ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (run_id, run_id, max(1, max_calls)),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    async def record_egress_fragment(
+        self,
+        run_id: str,
+        fragment_json: str,
+        *,
+        max_calls: int = 8,
+        max_chars: int = 4096,
+        now: float | None = None,
+    ) -> None:
+        """Async wrapper around :meth:`record_egress_fragment_sync`."""
+        async with self._lock:
+            self.record_egress_fragment_sync(
+                run_id,
+                fragment_json,
+                max_calls=max_calls,
+                max_chars=max_chars,
+                now=now,
+            )
+
+    def get_egress_fragments_sync(self, run_id: str, *, max_calls: int = 8) -> list[str]:
+        """Return recent egress argument fragments for ``run_id`` oldest-first."""
+        rows = self._conn.execute(
+            "SELECT fragment_json FROM run_fragments WHERE run_id = ? ORDER BY id DESC LIMIT ?",
+            (run_id, max(1, max_calls)),
+        ).fetchall()
+        return [str(r[0]) for r in reversed(rows)]
+
+    async def get_egress_fragments(self, run_id: str, *, max_calls: int = 8) -> list[str]:
+        """Async wrapper around :meth:`get_egress_fragments_sync`."""
+        async with self._lock:
+            return self.get_egress_fragments_sync(run_id, max_calls=max_calls)

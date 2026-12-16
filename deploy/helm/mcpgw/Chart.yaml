@@ -1,0 +1,14 @@
+apiVersion: v2
+name: mcpgw
+description: Verifiable MCP Gateway with provenance, tool pinning, policy enforcement, and signed evidence
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - mcp
+  - security
+  - gateway
+  - ai-agents
+home: https://github.com/nk-gujjar/MCPGateway
+sources:
+  - https://github.com/nk-gujjar/MCPGateway

@@ -48,3 +48,6 @@ bench-p6:
 
 bench-p7:
 	$(UV) run mcpgw bench run --all
+
+bench-load:
+	$(UV) run mcpgw bench load --clients 50 100 500

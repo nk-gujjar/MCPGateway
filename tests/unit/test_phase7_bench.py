@@ -336,7 +336,7 @@ def test_recorder_scrubs_secrets_and_roundtrips_evidence_db(
 
 def test_public_benchmark_adapters_load_and_translate(tmp_path: Path) -> None:
     builtin = builtin_mcpsecbench_scenarios()
-    assert len(builtin) == 4
+    assert len(builtin) >= 30
     assert all(s.source == "mcpsecbench" for s in builtin)
 
     custom_sec = tmp_path / "mcpsec.json"

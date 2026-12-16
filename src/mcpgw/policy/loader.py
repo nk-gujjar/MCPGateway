@@ -33,6 +33,7 @@ class DefaultsModel(BaseModel):
 
     decision: Literal["allow", "deny"] = "deny"
     max_result_chars: int | None = Field(default=None, gt=0)
+    auto_tag_sinks: bool = True
 
 
 class PolicyMatchModel(BaseModel):
@@ -40,7 +41,9 @@ class PolicyMatchModel(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    identity: str | None = None
     group: str | None = None
+    role: str | None = None
     server: str | None = None
     tool: str | None = None
     tag: str | None = None
@@ -50,7 +53,9 @@ class PolicyMatchModel(BaseModel):
     @model_validator(mode="after")
     def _require_at_least_one_key(self) -> PolicyMatchModel:
         if (
-            self.group is None
+            self.identity is None
+            and self.group is None
+            and self.role is None
             and self.server is None
             and self.tool is None
             and self.tag is None
@@ -63,7 +68,9 @@ class PolicyMatchModel(BaseModel):
     def to_match(self) -> PolicyMatch:
         """Convert to immutable PolicyMatch dataclass."""
         return PolicyMatch(
+            identity=self.identity,
             group=self.group,
+            role=self.role,
             server=self.server,
             tool=self.tool,
             tag=self.tag,
@@ -276,6 +283,7 @@ def parse_policy_text(raw_text: str, *, source_name: str = "<policy>") -> Policy
         rules=rules,
         limits=limits,
         max_result_chars=model.defaults.max_result_chars,
+        auto_tag_sinks=model.defaults.auto_tag_sinks,
     )
 
 

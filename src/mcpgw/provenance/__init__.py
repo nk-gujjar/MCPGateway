@@ -8,7 +8,7 @@ from mcpgw.provenance.fingerprint import (
     pack_fingerprints,
     unpack_fingerprints,
 )
-from mcpgw.provenance.flows import check_flow
+from mcpgw.provenance.flows import check_flow, check_fragmented_flow, extract_leaf_fields
 from mcpgw.provenance.models import (
     DEFAULT_SHINGLE_THRESHOLD,
     MAX_FINGERPRINTS_PER_RUN,
@@ -38,9 +38,11 @@ __all__ = [
     "RunStore",
     "SHINGLE_SIZE",
     "check_flow",
+    "check_fragmented_flow",
     "compute_shingles",
     "extract_decode_candidates",
     "extract_high_entropy_tokens",
+    "extract_leaf_fields",
     "fingerprint_text",
     "flatten_arguments",
     "is_high_entropy_token",

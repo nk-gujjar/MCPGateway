@@ -11,16 +11,24 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 from mcpgw.approvals.models import ApprovalScope, ApprovalStatus
 from mcpgw.approvals.store import ApprovalStore
 from mcpgw.cli.importer import default_claude_desktop_config_path, import_claude_desktop
 from mcpgw.creds.store import CredentialStore, resolve_default_kms
 from mcpgw.edge.gateway import GatewayServer, _resolve_policy_path, _resolve_storage_path
+from mcpgw.evidence.anchors import load_anchor_records_from_file, verify_against_anchors
 from mcpgw.evidence.keys import generate_ed25519_keypair, load_public_keyring
 from mcpgw.evidence.store import EvidenceInput, EvidenceStore, format_evidence_row
 from mcpgw.identity.auth import generate_api_key
 from mcpgw.pins.store import PinStatus, PinStore
 from mcpgw.policy.loader import PolicyError, load_policy
+from mcpgw.policy.tooling import (
+    evaluate_policy_case,
+    lint_policy,
+    summarize_audit_evidence,
+)
 from mcpgw.registry.config import ConfigError, load_config
 
 
@@ -104,6 +112,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to gateway YAML configuration file",
     )
 
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Audit gateway & policy configuration, untagged sink tools, and security posture",
+    )
+    doctor_parser.add_argument("--config", required=True, type=Path, help="Gateway config YAML")
+    doctor_parser.add_argument("--db", type=Path, default=None, help="Optional SQLite DB path")
+    doctor_parser.add_argument("--json", action="store_true", help="Emit JSON output")
+
     keys_parser = subparsers.add_parser("keys", help="Key and signing key management commands")
     keys_sub = keys_parser.add_subparsers(dest="keys_command", required=True)
     new_key_parser = keys_sub.add_parser(
@@ -111,6 +127,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Generate a new API key and print its SHA-256 hash",
     )
     new_key_parser.add_argument("--identity", required=True, help="Identity ID for the key")
+
+    rot_key_parser = keys_sub.add_parser(
+        "rotate-apikey",
+        help="Rotate an API key in gateway.yaml keeping the previous hash in secondary_key_hashes",
+    )
+    rot_key_parser.add_argument("--identity", required=True, help="Identity ID to rotate")
+    rot_key_parser.add_argument("--config", required=True, type=Path, help="Gateway config YAML")
+    rot_key_parser.add_argument("--expires-at", default=None, help="Optional ISO-8601 expiry")
+
+    rev_key_parser = keys_sub.add_parser(
+        "revoke-apikey",
+        help="Mark an API key identity revoked in gateway.yaml",
+    )
+    rev_key_parser.add_argument("--identity", required=True, help="Identity ID to revoke")
+    rev_key_parser.add_argument("--config", required=True, type=Path, help="Gateway config YAML")
 
     init_key_parser = keys_sub.add_parser(
         "init",
@@ -145,11 +176,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overwrite existing key files",
     )
 
-    policy_parser = subparsers.add_parser("policy", help="Policy validation commands")
+    policy_parser = subparsers.add_parser("policy", help="Policy validation and tooling commands")
     policy_sub = policy_parser.add_subparsers(dest="policy_command", required=True)
     policy_check = policy_sub.add_parser("check", help="Validate a policy YAML file")
     policy_check.add_argument("path", nargs="?", type=Path, help="Path to policy YAML file")
     policy_check.add_argument("--file", "--config", dest="opt_path", type=Path, help="Policy YAML")
+
+    policy_lint = policy_sub.add_parser("lint", help="Run static safety checks on policy YAML")
+    policy_lint.add_argument("path", nargs="?", type=Path, help="Path to policy YAML file")
+    policy_lint.add_argument("--file", dest="opt_path", type=Path, help="Policy YAML")
+    policy_lint.add_argument("--db", type=Path, default=None, help="Optional DB for known tools")
+    policy_lint.add_argument("--config", type=Path, default=None, help="Optional gateway YAML")
+
+    policy_test = policy_sub.add_parser("test", help="Run declarative policy test cases")
+    policy_test.add_argument("path", type=Path, help="Path to policy YAML file")
+    policy_test.add_argument("--cases", required=True, type=Path, help="YAML/JSON test cases file")
+    policy_test.add_argument("--mode", choices=["off", "audit", "enforce"], default="enforce")
+
+    policy_audit = policy_sub.add_parser(
+        "audit-report",
+        help="Summarize what audit mode would have blocked (and optionally simulate a new policy)",
+    )
+    policy_audit.add_argument("--db", type=Path, default=None, help="Evidence SQLite DB")
+    policy_audit.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+    policy_audit.add_argument("--simulate", type=Path, default=None, help="Candidate policy YAML")
+    policy_audit.add_argument("--limit", type=int, default=5000, help="Max evidence rows")
+
+    policy_sim = policy_sub.add_parser(
+        "simulate",
+        help="Simulate a candidate policy against recorded evidence traffic",
+    )
+    policy_sim.add_argument("path", type=Path, help="Candidate policy YAML")
+    policy_sim.add_argument("--db", type=Path, default=None, help="Evidence SQLite DB")
+    policy_sim.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+    policy_sim.add_argument("--limit", type=int, default=5000, help="Max evidence rows")
 
     evidence_parser = subparsers.add_parser("evidence", help="Evidence chain commands")
     evidence_sub = evidence_parser.add_subparsers(dest="evidence_command", required=True)
@@ -163,6 +223,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Ed25519 public key PEM file or directory (repeatable for key rotation)",
     )
+    ev_verify.add_argument(
+        "--anchor",
+        type=Path,
+        action="append",
+        default=None,
+        help="External checkpoint anchor JSONL file to detect tail truncation",
+    )
 
     ev_tail = evidence_sub.add_parser("tail", help="Print recent evidence records")
     ev_tail.add_argument("--db", type=Path, default=None, help="Path to evidence SQLite DB")
@@ -170,16 +237,30 @@ def build_parser() -> argparse.ArgumentParser:
     ev_tail.add_argument("-n", "--limit", type=int, default=20, help="Number of rows to print")
     ev_tail.add_argument("--follow", action="store_true", help="Follow new evidence rows")
 
-    ev_export = evidence_sub.add_parser("export", help="Export evidence records as canonical JSONL")
+    ev_export = evidence_sub.add_parser("export", help="Export evidence records (JSONL or OTLP)")
     ev_export.add_argument("--db", type=Path, default=None, help="Path to evidence SQLite DB")
     ev_export.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
-    ev_export.add_argument("-o", "--out", type=Path, default=None, help="Output JSONL path")
+    ev_export.add_argument("-o", "--out", type=Path, default=None, help="Output file path")
     ev_export.add_argument("--after-seq", type=int, default=0, help="Export records with seq > N")
+    ev_export.add_argument(
+        "--format",
+        choices=["jsonl", "otlp"],
+        default="jsonl",
+        help="Export format: canonical JSONL or SIEM-ready OTLP JSON",
+    )
     ev_export.add_argument(
         "--include-checkpoints",
         action="store_true",
         help="Include checkpoint summary lines at end of JSONL export",
     )
+
+    ev_prune = evidence_sub.add_parser(
+        "prune",
+        help="Apply evidence retention policy (prunes rows older than N days)",
+    )
+    ev_prune.add_argument("--db", type=Path, default=None, help="Path to evidence SQLite DB")
+    ev_prune.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
+    ev_prune.add_argument("--retention-days", type=int, required=True, help="Retention window days")
 
     pins_parser = subparsers.add_parser("pins", help="Tool definition pin commands")
     pins_sub = pins_parser.add_subparsers(dest="pins_command", required=True)
@@ -299,6 +380,25 @@ def build_parser() -> argparse.ArgumentParser:
     bench_rep = bench_sub.add_parser("replay", help="Replay benign trace YAML suite(s)")
     bench_rep.add_argument("trace_path", type=Path, help="Benign trace YAML file or directory")
     bench_rep.add_argument("--seed", type=int, default=42, help="Seed for replay")
+
+    bench_load = bench_sub.add_parser(
+        "load",
+        help="Run concurrent HTTP/gateway throughput, p99 latency & memory benchmark",
+    )
+    bench_load.add_argument(
+        "--clients",
+        type=int,
+        nargs="+",
+        default=[50, 100, 500],
+        help="Concurrency levels to sweep (default: 50 100 500)",
+    )
+    bench_load.add_argument(
+        "--calls-per-client",
+        type=int,
+        default=4,
+        help="Sequential calls issued per concurrent client",
+    )
+    bench_load.add_argument("--out-json", type=Path, default=None, help="JSON output path")
 
     import_parser = subparsers.add_parser("import", help="Import external MCP client configs")
     import_sub = import_parser.add_subparsers(dest="import_command", required=True)
@@ -450,6 +550,344 @@ def _cmd_policy_check(policy_path: Path | None) -> int:
     return 0
 
 
+def _cmd_policy_lint(
+    policy_path: Path | None,
+    *,
+    db: Path | None = None,
+    config: Path | None = None,
+) -> int:
+    if policy_path is None:
+        print("Error: policy file path is required", file=sys.stderr)
+        return 2
+    try:
+        policy = load_policy(policy_path)
+    except PolicyError as exc:
+        print(f"Policy invalid: {exc}", file=sys.stderr)
+        return 1
+
+    known_tools: list[tuple[str, str]] = []
+    try:
+        db_path = _resolve_db_path(db, config) if (db is not None or config is not None) else None
+    except ConfigError:
+        db_path = None
+    if db_path is not None and db_path.is_file():
+        pins = PinStore(db_path)
+        try:
+            known_tools = [(p.server, p.tool) for p in pins.list_pins()]
+        finally:
+            pins.close()
+
+    findings = lint_policy(policy, known_tools=known_tools)
+    if not findings:
+        print(f"Policy lint OK: {policy_path} (0 issues)")
+        return 0
+    has_err = False
+    for f in findings:
+        if f.severity == "error":
+            has_err = True
+        print(f"[{f.severity.upper()}] {f.code}: {f.message}")
+    return 1 if has_err else 0
+
+
+def _cmd_policy_test(
+    policy_path: Path,
+    *,
+    cases_path: Path,
+    mode: str = "enforce",
+) -> int:
+    try:
+        policy = load_policy(policy_path)
+    except PolicyError as exc:
+        print(f"Policy invalid: {exc}", file=sys.stderr)
+        return 1
+    if not cases_path.is_file():
+        print(f"Test cases file not found: {cases_path}", file=sys.stderr)
+        return 1
+    raw = yaml.safe_load(cases_path.read_text(encoding="utf-8"))
+    cases = (
+        raw if isinstance(raw, list) else (raw.get("cases", []) if isinstance(raw, dict) else [])
+    )
+    if not cases:
+        print("No policy test cases found.", file=sys.stderr)
+        return 1
+
+    mode_lit = mode if mode in ("off", "audit", "enforce") else "enforce"
+    results = [evaluate_policy_case(policy, c, mode=mode_lit) for c in cases]  # type: ignore[arg-type]
+    failed = 0
+    for r in results:
+        status = "PASS" if r.passed else "FAIL"
+        print(
+            f"[{status}] {r.name}: decision={r.actual_decision} (expected {r.expected_decision}), "
+            f"reason={r.actual_reason}, rule={r.rule_id or '-'}"
+        )
+        if not r.passed:
+            failed += 1
+    print(f"Policy tests: {len(results) - failed}/{len(results)} passed")
+    return 1 if failed else 0
+
+
+def _cmd_policy_audit_report(
+    *,
+    db: Path | None,
+    config: Path | None,
+    simulate_policy_path: Path | None,
+    limit: int,
+) -> int:
+    try:
+        db_path = _resolve_db_path(db, config)
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if not db_path.is_file():
+        print(f"Evidence database not found: {db_path}", file=sys.stderr)
+        return 1
+
+    cand_policy = None
+    if simulate_policy_path is not None:
+        try:
+            cand_policy = load_policy(simulate_policy_path)
+        except PolicyError as exc:
+            print(f"Candidate policy invalid: {exc}", file=sys.stderr)
+            return 1
+
+    store = EvidenceStore(db_path)
+    try:
+        rows = [json.loads(line) for line in store.iter_export_lines(after_seq=0)][:limit]
+    finally:
+        store.close()
+    for r in rows:
+        if isinstance(r.get("labels"), str):
+            try:
+                r["labels"] = json.loads(r["labels"])
+            except Exception:
+                r["labels"] = []
+
+    summary = summarize_audit_evidence(rows, policy=cand_policy)
+    print(
+        f"Audit Report: {summary.would_deny_count} would-deny call(s) out of {summary.total_calls}"
+    )
+    if summary.by_target:
+        print("Top targets flagged:")
+        for tgt, cnt in summary.by_target:
+            print(f"  {tgt}: {cnt}")
+    if summary.by_reason:
+        print("Top reasons:")
+        for rsn, cnt in summary.by_reason:
+            print(f"  {rsn}: {cnt}")
+    if cand_policy is not None:
+        print(
+            f"Policy simulation ({cand_policy.policy_version}): "
+            f"{len(summary.simulated_changes)} change(s)"
+        )
+        for chg in summary.simulated_changes[:50]:
+            print(
+                f"  seq={chg['seq']} {chg['target']} ({chg['identity']}): "
+                f"{chg['previous_decision']} -> {chg['simulated_decision']} "
+                f"({chg['simulated_reason']})"
+            )
+    return 0
+
+
+def _cmd_doctor(config_path: Path, *, db: Path | None = None, as_json: bool = False) -> int:
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        print(f"Configuration invalid: {exc}", file=sys.stderr)
+        return 1
+
+    checks: list[dict[str, str]] = []
+    if cfg.mode == "off":
+        checks.append(
+            {
+                "severity": "warning",
+                "code": "DOC-MODE-OFF",
+                "message": "gateway mode is 'off' — policy, pinning, and provenance are disabled.",
+            }
+        )
+    if cfg.pins is None or cfg.pins.first_seen == "tofu":
+        checks.append(
+            {
+                "severity": "info",
+                "code": "DOC-PINS-TOFU",
+                "message": "pins.first_seen is 'tofu'; consider 'hold' in regulated environments.",
+            }
+        )
+    for srv in cfg.servers:
+        if srv.transport == "http":
+            if not srv.ssrf_protection:
+                checks.append(
+                    {
+                        "severity": "warning",
+                        "code": "DOC-SSRF-DISABLED",
+                        "message": f"HTTP upstream '{srv.alias}' has ssrf_protection disabled.",
+                    }
+                )
+            if srv.allow_private_networks:
+                checks.append(
+                    {
+                        "severity": "warning",
+                        "code": "DOC-PRIVATE-NET",
+                        "message": f"HTTP upstream '{srv.alias}' allows private networks.",
+                    }
+                )
+            if (
+                srv.url
+                and srv.url.startswith("http://")
+                and "127.0.0.1" not in srv.url
+                and "localhost" not in srv.url
+            ):
+                checks.append(
+                    {
+                        "severity": "warning",
+                        "code": "DOC-PLAINTEXT-HTTP",
+                        "message": (
+                            f"HTTP upstream '{srv.alias}' uses plaintext HTTP instead of HTTPS."
+                        ),
+                    }
+                )
+            if not srv.verify_tls:
+                checks.append(
+                    {
+                        "severity": "warning",
+                        "code": "DOC-TLS-NOVERIFY",
+                        "message": f"HTTP upstream '{srv.alias}' has verify_tls disabled.",
+                    }
+                )
+        if srv.allow_sampling or srv.allow_elicitation:
+            checks.append(
+                {
+                    "severity": "warning",
+                    "code": "DOC-SERVER-INIT-IO",
+                    "message": (
+                        f"Upstream '{srv.alias}' enables server-initiated sampling/elicitation."
+                    ),
+                }
+            )
+
+    for ident in cfg.identities:
+        if ident.auth.type == "api_key" and ident.auth.revoked:
+            checks.append(
+                {
+                    "severity": "info",
+                    "code": "DOC-KEY-REVOKED",
+                    "message": f"API key for '{ident.id}' is marked revoked.",
+                }
+            )
+
+    if cfg.evidence is None or not cfg.evidence.signing_key_path:
+        checks.append(
+            {
+                "severity": "warning",
+                "code": "DOC-NO-SIGNING-KEY",
+                "message": (
+                    "evidence.signing_key_path is unset; checkpoints are not Ed25519-signed."
+                ),
+            }
+        )
+    elif not cfg.evidence.checkpoint_anchors:
+        checks.append(
+            {
+                "severity": "info",
+                "code": "DOC-NO-ANCHOR",
+                "message": (
+                    "evidence.checkpoint_anchors is empty; configure "
+                    "file/webhook/s3_object_lock anchor to prevent DB tail truncation."
+                ),
+            }
+        )
+
+    db_path = db or Path(_resolve_storage_path(cfg.storage.url, config_path.parent))
+    known_tools: list[tuple[str, str]] = []
+    if db_path.is_file():
+        pins = PinStore(db_path)
+        try:
+            known_tools = [(p.server, p.tool) for p in pins.list_pins()]
+        finally:
+            pins.close()
+
+    if cfg.policy_file:
+        try:
+            policy = load_policy(_resolve_policy_path(cfg.policy_file, config_path.parent))
+            for f in lint_policy(policy, known_tools=known_tools):
+                checks.append({"severity": f.severity, "code": f.code, "message": f.message})
+        except PolicyError as exc:
+            checks.append({"severity": "error", "code": "DOC-POLICY-ERR", "message": str(exc)})
+    else:
+        checks.append(
+            {
+                "severity": "warning",
+                "code": "DOC-NO-POLICY",
+                "message": "No policy_file configured; default-deny applies.",
+            }
+        )
+
+    if as_json:
+        print(json.dumps({"config": str(config_path), "checks": checks}, indent=2))
+    elif not checks:
+        print(f"Doctor OK: {config_path} (no issues found)")
+    else:
+        for ch in checks:
+            print(f"[{ch['severity'].upper()}] {ch['code']}: {ch['message']}")
+    return 1 if any(c["severity"] == "error" for c in checks) else 0
+
+
+def _cmd_keys_rotate_apikey(identity_id: str, config_path: Path, expires_at: str | None) -> int:
+    try:
+        raw_text = config_path.read_text(encoding="utf-8")
+        data = yaml.safe_load(raw_text)
+    except OSError as exc:
+        print(f"Error reading {config_path}: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(data, dict):
+        print("Error: invalid gateway YAML", file=sys.stderr)
+        return 1
+    identities = data.get("identities", [])
+    target = next(
+        (i for i in identities if isinstance(i, dict) and i.get("id") == identity_id), None
+    )
+    if target is None or target.get("auth", {}).get("type") != "api_key":
+        print(
+            f"Error: api_key identity '{identity_id}' not found in {config_path}", file=sys.stderr
+        )
+        return 1
+    full_key, new_hash = generate_api_key(identity_id)
+    auth = target["auth"]
+    old_hash = auth.get("key_hash")
+    sec_list = list(auth.get("secondary_key_hashes") or [])
+    if old_hash and old_hash not in sec_list:
+        sec_list.insert(0, old_hash)
+    auth["key_hash"] = new_hash
+    auth["secondary_key_hashes"] = sec_list
+    if expires_at is not None:
+        auth["expires_at"] = expires_at
+    config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    print(f"Rotated API key for '{identity_id}' (previous hash retained in secondary_key_hashes)")
+    print(f"new_api_key: {full_key}")
+    print(f"new_hash:    {new_hash}")
+    return 0
+
+
+def _cmd_keys_revoke_apikey(identity_id: str, config_path: Path) -> int:
+    try:
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        print(f"Error reading {config_path}: {exc}", file=sys.stderr)
+        return 1
+    identities = data.get("identities", []) if isinstance(data, dict) else []
+    target = next(
+        (i for i in identities if isinstance(i, dict) and i.get("id") == identity_id), None
+    )
+    if target is None or target.get("auth", {}).get("type") != "api_key":
+        print(
+            f"Error: api_key identity '{identity_id}' not found in {config_path}", file=sys.stderr
+        )
+        return 1
+    target["auth"]["revoked"] = True
+    config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    print(f"Revoked API key for identity '{identity_id}' in {config_path}")
+    return 0
+
+
 def _resolve_db_path(db: Path | None, config: Path | None) -> Path:
     if db is not None:
         return db
@@ -463,6 +901,7 @@ def _cmd_evidence_verify(
     db: Path | None,
     config: Path | None,
     pubkeys: list[Path] | None = None,
+    anchors: list[Path] | None = None,
 ) -> int:
     try:
         db_path = _resolve_db_path(db, config)
@@ -481,13 +920,24 @@ def _cmd_evidence_verify(
             print(f"Error loading public key(s): {exc}", file=sys.stderr)
             return 1
 
+    anchor_records = []
+    if anchors:
+        for anc_path in anchors:
+            try:
+                anchor_records.extend(load_anchor_records_from_file(anc_path))
+            except (OSError, ValueError, KeyError) as exc:
+                print(f"Error loading anchor file {anc_path}: {exc}", file=sys.stderr)
+                return 1
+
     store = EvidenceStore(db_path)
     try:
         result = store.verify_chain(public_keys=keyring)
+        anchor_issues = verify_against_anchors(store, anchor_records) if anchor_records else []
     finally:
         store.close()
 
-    if result.ok:
+    all_issues = list(result.issues) + anchor_issues
+    if not all_issues:
         cp_msg = ""
         if result.last_verified_checkpoint is not None:
             cp = result.last_verified_checkpoint
@@ -495,15 +945,17 @@ def _cmd_evidence_verify(
                 f", last verified checkpoint id={cp.id} seq={cp.seq_from}..{cp.seq_to} "
                 f"key_id={cp.key_id}"
             )
-        print(f"Evidence chain OK ({result.checked_count} record(s) verified{cp_msg})")
+        anc_msg = f", {len(anchor_records)} anchor(s) checked" if anchor_records else ""
+        print(f"Evidence chain OK ({result.checked_count} record(s) verified{cp_msg}{anc_msg})")
         return 0
 
+    first_bad = all_issues[0].seq
     print(
-        f"Evidence chain FAILED at seq={result.first_bad_seq} "
-        f"({len(result.issues)} issue(s) across {result.checked_count} record(s)):",
+        f"Evidence chain FAILED at seq={first_bad} "
+        f"({len(all_issues)} issue(s) across {result.checked_count} record(s)):",
         file=sys.stderr,
     )
-    for issue in result.issues:
+    for issue in all_issues:
         print(f"  seq={issue.seq} [{issue.kind}]: {issue.detail}", file=sys.stderr)
     return 1
 
@@ -515,6 +967,7 @@ def _cmd_evidence_export(
     out_path: Path | None,
     after_seq: int,
     include_checkpoints: bool,
+    fmt: str = "jsonl",
 ) -> int:
     try:
         db_path = _resolve_db_path(db, config)
@@ -527,22 +980,53 @@ def _cmd_evidence_export(
 
     store = EvidenceStore(db_path)
     try:
-        lines = list(
-            store.iter_export_lines(
-                after_seq=after_seq,
-                include_checkpoints=include_checkpoints,
+        if fmt == "otlp":
+            payload = json.dumps(store.iter_otlp_payload(after_seq=after_seq), indent=2) + "\n"
+            count = len(payload.splitlines())
+        else:
+            lines = list(
+                store.iter_export_lines(
+                    after_seq=after_seq,
+                    include_checkpoints=include_checkpoints,
+                )
             )
-        )
+            payload = "\n".join(lines) + ("\n" if lines else "")
+            count = len(lines)
     finally:
         store.close()
 
-    payload = "\n".join(lines) + ("\n" if lines else "")
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(payload, encoding="utf-8")
-        print(f"Exported {len(lines)} JSONL record(s) to {out_path}")
+        print(f"Exported {fmt.upper()} evidence ({count} lines) to {out_path}")
     else:
         sys.stdout.write(payload)
+    return 0
+
+
+def _cmd_evidence_prune(
+    *,
+    db: Path | None,
+    config: Path | None,
+    retention_days: int,
+) -> int:
+    try:
+        db_path = _resolve_db_path(db, config)
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if not db_path.is_file():
+        print(f"Evidence database not found: {db_path}", file=sys.stderr)
+        return 1
+    store = EvidenceStore(db_path)
+    try:
+        deleted = store.prune_older_than(retention_days)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+    print(f"Pruned {deleted} evidence row(s) older than {retention_days} day(s)")
     return 0
 
 
@@ -872,6 +1356,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "validate-config":
         return _cmd_validate_config(args.config)
+    if args.command == "doctor":
+        return _cmd_doctor(args.config, db=args.db, as_json=bool(args.json))
     if args.command == "serve":
         cfg_dir = args.config.resolve().parent
         _load_dotenv(cfg_dir / ".env")
@@ -885,6 +1371,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "keys":
         if args.keys_command == "new-apikey":
             return _cmd_new_apikey(args.identity)
+        if args.keys_command == "rotate-apikey":
+            return _cmd_keys_rotate_apikey(args.identity, args.config, args.expires_at)
+        if args.keys_command == "revoke-apikey":
+            return _cmd_keys_revoke_apikey(args.identity, args.config)
         if args.keys_command == "init":
             return _cmd_keys_init(
                 priv_path=args.priv,
@@ -894,11 +1384,30 @@ def main(argv: list[str] | None = None) -> int:
                 passphrase_env=args.passphrase_env,
                 force=args.force,
             )
-    if args.command == "policy" and args.policy_command == "check":
-        return _cmd_policy_check(args.opt_path or args.path)
+    if args.command == "policy":
+        if args.policy_command == "check":
+            return _cmd_policy_check(args.opt_path or args.path)
+        if args.policy_command == "lint":
+            return _cmd_policy_lint(args.opt_path or args.path, db=args.db, config=args.config)
+        if args.policy_command == "test":
+            return _cmd_policy_test(args.path, cases_path=args.cases, mode=args.mode)
+        if args.policy_command == "audit-report":
+            return _cmd_policy_audit_report(
+                db=args.db,
+                config=args.config,
+                simulate_policy_path=args.simulate,
+                limit=args.limit,
+            )
+        if args.policy_command == "simulate":
+            return _cmd_policy_audit_report(
+                db=args.db,
+                config=args.config,
+                simulate_policy_path=args.path,
+                limit=args.limit,
+            )
     if args.command == "evidence":
         if args.evidence_command == "verify":
-            return _cmd_evidence_verify(args.db, args.config, args.pubkey)
+            return _cmd_evidence_verify(args.db, args.config, args.pubkey, args.anchor)
         if args.evidence_command == "tail":
             return _cmd_evidence_tail(args.db, args.config, args.limit, args.follow)
         if args.evidence_command == "export":
@@ -908,6 +1417,13 @@ def main(argv: list[str] | None = None) -> int:
                 out_path=args.out,
                 after_seq=args.after_seq,
                 include_checkpoints=args.include_checkpoints,
+                fmt=args.format,
+            )
+        if args.evidence_command == "prune":
+            return _cmd_evidence_prune(
+                db=args.db,
+                config=args.config,
+                retention_days=args.retention_days,
             )
     if args.command == "pins":
         if args.pins_command == "list":

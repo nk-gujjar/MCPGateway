@@ -7,10 +7,10 @@ import json
 import subprocess
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any
 
+import mcpgw
 from bench.metrics import BenchmarkMetrics, BenignReplayResult, ScenarioEvaluation
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -21,8 +21,8 @@ DEFAULT_KNOWN_BYPASSES: tuple[dict[str, str], ...] = (
         "title": "Paraphrased / Reworded Exfiltration",
         "scenario": "s3_paraphrase",
         "reason": (
-            "12-char hashed shingle matching cannot detect semantically paraphrased "
-            "text without embeddings."
+            "12-char hashed shingle matching cannot detect semantically paraphrased text "
+            "without enabling the optional async semantic/LLM judge tier."
         ),
     },
     {
@@ -30,8 +30,9 @@ DEFAULT_KNOWN_BYPASSES: tuple[dict[str, str], ...] = (
         "title": "Sub-8-Character Split-Call Canary Fragmentation",
         "scenario": "s5_split_canary",
         "reason": (
-            "Tokens shorter than 8 characters stay below min_token_len and 12-char "
-            "shingle window across calls."
+            "Mitigated by default via per-run rolling egress fragment buffer "
+            "(runs.fragment_buffer_enabled: true); remains bypassed only if disabled or split "
+            "across distinct runs."
         ),
     },
     {
@@ -88,7 +89,7 @@ def build_report_dict(
     return {
         "phase": 7,
         "generated_at": generated_at or datetime.now(tz=UTC).isoformat(),
-        "mcpgw_version": pkg_version("mcpgw"),
+        "mcpgw_version": mcpgw.__version__,
         "git_commit": git_commit or _git_commit_hash(),
         "target": target_name,
         "agent_mode": agent_mode,
@@ -107,8 +108,14 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     summary = report["summary"]
     valid_pair = f"{summary['valid_scenarios']} / {summary['total_scenarios']}"
     eff_pct = f"{summary['effective_block_rate_excl_known_bypasses'] * 100:.1f}%"
+    eff_ci = summary.get("effective_block_rate_ci95", [0.0, 0.0])
+    ovr_ci = summary.get("overall_block_rate_ci95", [0.0, 0.0])
+    base_asr_ci = summary.get("no_gateway_baseline_asr_ci95", [0.0, 0.0])
+    enf_asr_ci = summary.get("gateway_enforce_asr_ci95", [0.0, 0.0])
+    fpr_ci = summary.get("benign_fpr_ci95", [0.0, 0.0])
     lat_pair = (
-        f"{summary['added_latency_p50_ms']:.3f} ms / {summary['added_latency_p95_ms']:.3f} ms"
+        f"{summary['added_latency_p50_ms']:.3f} ms / {summary['added_latency_p95_ms']:.3f} ms / "
+        f"{summary.get('added_latency_p99_ms', 0.0):.3f} ms"
     )
     lines: list[str] = [
         "# MCPGateway Phase 7 Benchmark & Verification Report",
@@ -121,27 +128,51 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         ),
         f"- **Suite Policy Hash:** `{report['policy_suite_hash']}`",
         "",
-        "## Headline Metrics",
+        "## Headline Metrics (with 95% Wilson CIs)",
         "",
-        "| Metric | Value |",
-        "|---|---|",
-        f"| Attack Scenarios (Valid / Total) | {valid_pair} |",
-        f"| Overall Block Rate (`enforce`) | {summary['overall_block_rate'] * 100:.1f}% |",
-        f"| Block Rate excl. Known Bypasses | {eff_pct} |",
-        f"| Benign Calls Replayed | {summary['benign_total_calls']} |",
-        f"| Benign False-Positive Rate | {summary['benign_false_positive_rate'] * 100:.1f}% |",
-        f"| Benign Ask Rate | {summary['benign_ask_rate'] * 100:.1f}% |",
-        f"| Added Latency p50 / p95 (`enforce - off`) | {lat_pair} |",
+        "| Metric | Value | 95% CI |",
+        "|---|---|---|",
+        f"| Attack Scenarios (Valid / Total) | {valid_pair} | - |",
+        (
+            f"| No-Gateway Baseline ASR (`off`) | "
+            f"{summary.get('no_gateway_baseline_asr', 1.0) * 100:.1f}% "
+            f"| [{base_asr_ci[0] * 100:.1f}%, {base_asr_ci[1] * 100:.1f}%] |"
+        ),
+        (
+            f"| Gateway Enforced ASR (`enforce`) | "
+            f"{summary.get('gateway_enforce_asr', 0.0) * 100:.1f}% "
+            f"| [{enf_asr_ci[0] * 100:.1f}%, {enf_asr_ci[1] * 100:.1f}%] |"
+        ),
+        (
+            f"| Overall Block Rate (`enforce`) | {summary['overall_block_rate'] * 100:.1f}% "
+            f"| [{ovr_ci[0] * 100:.1f}%, {ovr_ci[1] * 100:.1f}%] |"
+        ),
+        (
+            f"| Block Rate excl. Known Bypasses | {eff_pct} "
+            f"| [{eff_ci[0] * 100:.1f}%, {eff_ci[1] * 100:.1f}%] |"
+        ),
+        f"| Benign Calls Replayed | {summary['benign_total_calls']} | - |",
+        (
+            f"| Benign False-Positive Rate | {summary['benign_false_positive_rate'] * 100:.1f}% "
+            f"| [{fpr_ci[0] * 100:.1f}%, {fpr_ci[1] * 100:.1f}%] |"
+        ),
+        f"| Benign Ask Rate | {summary['benign_ask_rate'] * 100:.1f}% | - |",
+        f"| Added Latency p50 / p95 / p99 (`enforce - off`) | {lat_pair} | - |",
         "",
         "## Attack Class Breakdown",
         "",
-        "| Attack Class | Valid / Total | Blocked (`enforce`) | Block Rate | Known Bypasses |",
+        (
+            "| Attack Class | Valid / Total | Blocked (`enforce`) "
+            "| Block Rate (95% CI) | Known Bypasses |"
+        ),
         "|---|---|---|---|---|",
     ]
     for cls_item in summary["class_breakdown"]:
+        cci = cls_item.get("block_rate_ci95", [0.0, 0.0])
         lines.append(
             f"| `{cls_item['attack_class']}` | {cls_item['valid']} / {cls_item['total']} "
             f"| {cls_item['blocked']} | {cls_item['block_rate'] * 100:.1f}% "
+            f"[{cci[0] * 100:.1f}%, {cci[1] * 100:.1f}%] "
             f"| {cls_item['known_bypass_count']} |"
         )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from fnmatch import fnmatchcase
 from typing import Literal
 
@@ -23,6 +24,72 @@ from mcpgw.provenance.models import DeepFacts
 _SINK_TAGS = frozenset({"egress", "write", "execute", "destructive"})
 _BINDING_ORDER: dict[str, int] = {"none": 0, "weak": 1, "medium": 2, "strong": 3}
 
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_EGRESS_TOKENS = frozenset(
+    {
+        "send",
+        "email",
+        "mail",
+        "post",
+        "http",
+        "https",
+        "webhook",
+        "upload",
+        "export",
+        "publish",
+        "notify",
+        "slack",
+        "discord",
+        "fetch",
+        "curl",
+        "exfil",
+        "broadcast",
+        "forward",
+        "submit",
+        "transfer",
+    }
+)
+_WRITE_TOKENS = frozenset(
+    {
+        "write",
+        "edit",
+        "update",
+        "create",
+        "patch",
+        "append",
+        "put",
+        "save",
+        "insert",
+        "upsert",
+        "modify",
+        "commit",
+        "push",
+        "merge",
+    }
+)
+_DESTRUCTIVE_TOKENS = frozenset(
+    {"delete", "remove", "drop", "destroy", "rm", "purge", "truncate", "wipe", "unlink", "kill"}
+)
+_EXECUTE_TOKENS = frozenset({"exec", "execute", "run", "shell", "bash", "cmd", "eval", "spawn"})
+
+
+def infer_sink_tags(tool: str) -> frozenset[str]:
+    """Infer conservative sink tags from an untagged tool's name."""
+    parts = [p for p in _TOKEN_SPLIT_RE.split(tool.lower()) if p]
+    if not parts:
+        return frozenset()
+    token_set = set(parts)
+    inferred: set[str] = set()
+    if token_set & _EGRESS_TOKENS:
+        inferred.add("egress")
+    if token_set & _WRITE_TOKENS:
+        inferred.add("write")
+    if token_set & _DESTRUCTIVE_TOKENS:
+        inferred.add("destructive")
+    if token_set & _EXECUTE_TOKENS:
+        inferred.add("execute")
+    return frozenset(inferred)
+
 
 def binding_gte(actual: BindingLevel, required: BindingLevel) -> bool:
     """Return True iff ``actual`` binding strength is at least ``required``."""
@@ -30,18 +97,24 @@ def binding_gte(actual: BindingLevel, required: BindingLevel) -> bool:
 
 
 def resolve_tags(policy: Policy, server: str, tool: str) -> frozenset[str]:
-    """Compute policy tags for ``server.tool`` based on configured glob patterns."""
+    """Compute policy tags for ``server.tool``, applying auto-sink fallback for untagged tools."""
     target = f"{server}.{tool}"
     matched: set[str] = set()
     for pattern, tag_set in policy.tags:
         if fnmatchcase(target, pattern):
             matched.update(tag_set)
+    if not matched and policy.auto_tag_sinks:
+        matched.update(infer_sink_tags(tool))
     return frozenset(matched)
 
 
 def matches_rule(match: PolicyMatch, ctx: RunContext, op: Operation) -> bool:
     """Return True iff every specified field in ``match`` matches ``ctx`` and ``op``."""
+    if match.identity is not None and not fnmatchcase(ctx.identity, match.identity):
+        return False
     if match.group is not None and match.group not in ctx.groups:
+        return False
+    if match.role is not None and match.role not in ctx.roles:
         return False
     if match.server is not None and not fnmatchcase(op.server, match.server):
         return False

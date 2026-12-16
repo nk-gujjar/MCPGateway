@@ -2,6 +2,19 @@
 
 All notable changes to `mcpgw` are documented in this file.
 
+## [1.0.0] - Production v1.0.0 Hardening & Verifiability
+- **Licensing & Packaging:** Added Apache-2.0 `LICENSE`, synced package version (`1.0.0` in `pyproject.toml` and `mcpgw.__version__`), added `SECURITY.md`, `CONTRIBUTING.md`, `.github/workflows/release.yml` (PyPI OIDC), and Kubernetes Helm chart (`deploy/helm/mcpgw/`).
+- **Native MCP `2026-07-28` Stateless HTTP:** Added `listen.stateless_http` / `listen.json_response` configuration and `InMemorySubscriptionBus` + `ListenHandler` (`subscriptions/listen` with `ToolsListChanged`) alongside existing handshake-era support.
+- **Security Controls:**
+  - SSRF, DNS-rebinding, and TLS leaf/SPKI SHA-256 pinning (`mcpgw.edge.network` + `HttpUpstream`, `follow_redirects=False`).
+  - Guarded upstream `sampling/createMessage` and `elicitation/create` rejection + explicit `resources/read` and `prompts/get` denial logging.
+  - Auto-sink fallback tagging (`defaults.auto_tag_sinks: true` + `infer_sink_tags`) and `mcpgw doctor` posture audit.
+  - Run-token `jti` revocation (`MemoryJtiRevocationStore`, `POST /control/run-tokens/revoke`) and API-key rotation (`secondary_key_hashes`, `mcpgw keys rotate-apikey`), expiry (`expires_at`), and revocation (`mcpgw keys revoke-apikey`).
+  - Rolling per-run egress fragment buffer (`check_fragmented_flow` across SQLite/Postgres/Redis, mitigating `KB-02` by default) and optional off-by-default async semantic/LLM judge tier (`mcpgw.inspect.semantic`, addressing `KB-01`).
+  - External checkpoint anchoring (`FileAppendAnchor`, `WebhookAnchor`, `S3ObjectLockAnchor`, and `mcpgw evidence verify --anchor ...`) defeating post-checkpoint DB tail truncation.
+- **Policy Tooling, RBAC, UI, & SIEM Export:** Added `identity` and `role` RBAC matching, `mcpgw policy lint|test|audit-report|simulate`, zero-restart hot reload (mtime watch, `SIGHUP`, `POST /admin/api/policy/reload`), live Admin UI approvals (`POST /admin/api/approvals/{id}/{approve|deny}`), OTLP/JSON SIEM export (`mcpgw evidence export --format otlp`), `mcpgw evidence prune`, and `docs/POLICY_COOKBOOK.md`.
+- **Expanded Benchmarks & Demo:** Expanded MCPSecBench adapter to 34 scenarios (45 total attacks, 60 benign calls) with no-gateway baseline ASR and 95% Wilson CIs (`bench/results/phase-7.{json,md}`), added 50–500 concurrent client load & memory benchmark (`bench/load.py` -> `bench/results/load.{json,md}`), and added runnable `scripts/demo_trifecta.py` (`docs/DEMO.md`).
+
 ## [1.0.0] - Phase 8 (Team mode and hardening)
 - Implemented OAuth 2.1 resource-server JWT validation (`mcpgw.identity.oauth.OAuthVerifier`) with strict `alg` allowlist (rejecting `none`/symmetric confusion), required claim checks (`sub`, `exp`, `aud`, `iss`), static/remote JWKS caching, and zero-passthrough client token termination at `_BearerAuthMiddleware`.
 - Implemented gateway-issued HMAC-SHA256 run tokens (`mcpgw.identity.tokens`: `issue_run_token`, `verify_run_token`, `POST /control/run-tokens`, `X-MCPGW-Run-Token` / `_meta["mcpgw/run_token"]`) establishing **`strong`** run binding with clean fallback on tampered/expired/foreign tokens.

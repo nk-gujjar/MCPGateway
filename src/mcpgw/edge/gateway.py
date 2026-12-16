@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import sqlite3
 import time
 import uuid
@@ -25,6 +26,8 @@ from mcp.server import NotificationOptions, Server
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
 from mcp.server.stdio import stdio_server
+from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler, ToolsListChanged
+from mcp.shared.exceptions import MCPError
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mcpgw.admin.api import build_admin_routes
@@ -34,17 +37,23 @@ from mcpgw.creds.store import CredentialStore
 from mcpgw.edge.errors import UpstreamError, UpstreamTimeout, UpstreamUnavailable
 from mcpgw.edge.resilience import CircuitBreaker
 from mcpgw.edge.upstream import create_upstream
+from mcpgw.evidence.anchors import build_checkpoint_anchors
 from mcpgw.evidence.canonical import hash_arguments
 from mcpgw.evidence.keys import SigningKey, load_private_key
 from mcpgw.evidence.store import EvidenceInput
 from mcpgw.identity.auth import Authenticator, build_run_context
 from mcpgw.identity.models import IdentityRecord, RunContext
 from mcpgw.identity.oauth import OAuthVerifier
-from mcpgw.identity.tokens import resolve_run_token_secret, verify_run_token
+from mcpgw.identity.tokens import (
+    MemoryJtiRevocationStore,
+    resolve_run_token_secret,
+    verify_run_token,
+)
 from mcpgw.inspect.arguments import inspect_arguments
 from mcpgw.inspect.definition import inspect_definition, max_severity
 from mcpgw.inspect.models import Finding, Severity
 from mcpgw.inspect.results import DEFAULT_MAX_RESULT_CHARS, apply_result_inspection
+from mcpgw.inspect.semantic import SemanticJudge, build_semantic_judge
 from mcpgw.obs.langfuse import LangfuseExporter
 from mcpgw.obs.telemetry import TelemetryManager
 from mcpgw.policy.engine import (
@@ -62,7 +71,7 @@ from mcpgw.policy.engine import (
 from mcpgw.policy.loader import load_policy
 from mcpgw.policy.models import Counters, Decision, Operation, Policy
 from mcpgw.provenance.fingerprint import fingerprint_text
-from mcpgw.provenance.flows import check_flow
+from mcpgw.provenance.flows import check_flow, check_fragmented_flow, extract_leaf_fields
 from mcpgw.provenance.models import DeepFacts, FingerprintSet
 from mcpgw.registry.config import (
     ApprovalsConfig,
@@ -308,12 +317,25 @@ class GatewayServer:
         self._counters = Counters()
         self._transport_mode: Literal["stdio", "http"] = "stdio"
 
+        self._config_dir = config_dir
+        self._policy_path: Path | None = (
+            _resolve_policy_path(config.policy_file, config_dir) if config.policy_file else None
+        )
+        self._policy_mtime_ns: int | None = (
+            self._policy_path.stat().st_mtime_ns
+            if self._policy_path is not None and self._policy_path.is_file()
+            else None
+        )
         if policy is not None:
             self.policy = policy
-        elif config.policy_file:
-            self.policy = load_policy(_resolve_policy_path(config.policy_file, config_dir))
+        elif self._policy_path is not None:
+            self.policy = load_policy(self._policy_path)
         else:
             self.policy = Policy(version=1, policy_version="0" * 12, default_decision="deny")
+
+        self._jti_revocations = MemoryJtiRevocationStore()
+        self._fragment_fallback: dict[str, deque[str]] = {}
+        self._semantic_excerpts: dict[str, deque[str]] = {}
 
         resolved_storage = _resolve_storage_path(config.storage.url, config_dir)
         runs_cfg = config.runs or RunsConfig()
@@ -418,11 +440,24 @@ class GatewayServer:
                     self._obs_cfg.langfuse_secret_key_env,
                 )
 
+        self._checkpoint_anchors = build_checkpoint_anchors(
+            self._evidence_cfg.checkpoint_anchors,
+            config_dir=config_dir,
+        )
+        self._semantic_judge: SemanticJudge | None = build_semantic_judge(
+            enabled=self._inspection_cfg.semantic_judge_enabled,
+            endpoint=self._inspection_cfg.semantic_judge_endpoint,
+            model=self._inspection_cfg.semantic_judge_model,
+            api_key_env=self._inspection_cfg.semantic_judge_api_key_env,
+            threshold=self._inspection_cfg.semantic_judge_threshold,
+            timeout_s=self._inspection_cfg.semantic_judge_timeout_s,
+        )
         upstreams = {
             server_cfg.alias: create_upstream(
                 server_cfg,
                 cwd=cwd,
                 credentials=self.credentials,
+                on_security_event=self._on_upstream_security_event,
             )
             for server_cfg in config.servers
         }
@@ -432,18 +467,23 @@ class GatewayServer:
             on_tools_observed=self._reconcile_pins,
             is_upstream_blocked=self._is_circuit_open,
         )
+        self._subscription_bus = InMemorySubscriptionBus()
         self.server: Server[None] = Server(
             "mcpgw",
             version="1.0.0",
             on_list_tools=self._on_list_tools,
             on_call_tool=self._on_call_tool,
             on_list_resources=self._on_list_resources,
+            on_read_resource=self._on_read_resource,
             on_list_prompts=self._on_list_prompts,
+            on_get_prompt=self._on_get_prompt,
+            on_subscriptions_listen=ListenHandler(self._subscription_bus),
         )
         self._refresh_task: asyncio.Task[None] | None = None
         self._health_task: asyncio.Task[None] | None = None
         self._checkpoint_task: asyncio.Task[None] | None = None
         self._langfuse_flush_task: asyncio.Task[None] | None = None
+        self._policy_watch_task: asyncio.Task[None] | None = None
         self._checkpoint_lock = asyncio.Lock()
         self._approval_created_at: dict[str, float] = {}
         self._webhook: WebhookNotifier | None = webhook
@@ -500,7 +540,7 @@ class GatewayServer:
         return self._signing_key
 
     async def _maybe_checkpoint(self, *, force: bool = False) -> None:
-        """Create a signed evidence checkpoint when cadence N or shutdown force applies."""
+        """Create a signed evidence checkpoint and publish to external anchors."""
         if self._signing_key is None:
             return
         async with self._checkpoint_lock:
@@ -510,9 +550,63 @@ class GatewayServer:
                     or self.evidence.pending_checkpoint_count_sync()
                     >= self._evidence_cfg.checkpoint_every_n
                 ):
-                    await self.evidence.create_checkpoint(self._signing_key)
+                    cp = await self.evidence.create_checkpoint(self._signing_key)
+                    if cp is not None and self._checkpoint_anchors:
+                        for anchor in self._checkpoint_anchors:
+                            try:
+                                await anchor.publish(cp)
+                            except Exception as anc_exc:
+                                logger.warning("External checkpoint anchor failed: %s", anc_exc)
             except (sqlite3.Error, OSError) as exc:
                 logger.warning("Evidence checkpoint write error: %s", exc)
+
+    async def _on_upstream_security_event(self, alias: str, kind: str, detail: str) -> None:
+        """Record upstream-initiated sampling/elicitation attempts in the evidence log."""
+        reason = (
+            "deny.sampling_blocked"
+            if kind == "sampling/createMessage"
+            else "deny.elicitation_blocked"
+        )
+        self._telemetry.record_decision(decision="deny", reason=reason, mode=self.config.mode)
+        with contextlib.suppress(sqlite3.Error, OSError):
+            await self.evidence.append(
+                EvidenceInput(
+                    kind="call",
+                    identity="upstream",
+                    server=alias,
+                    tool=kind,
+                    findings=[detail],
+                    decision="deny",
+                    reason=reason,
+                    policy_version=self.policy.policy_version,
+                    mode=self.config.mode,
+                )
+            )
+
+    async def reload_policy(self, *, actor: str = "reload") -> str:
+        """Atomically reload ``policy_file`` without restarting the gateway."""
+        if self._policy_path is None:
+            raise ValueError("No policy_file configured")
+        new_policy = load_policy(self._policy_path)
+        old_ver = self.policy.policy_version
+        self.policy = new_policy
+        with contextlib.suppress(OSError):
+            self._policy_mtime_ns = self._policy_path.stat().st_mtime_ns
+        if old_ver != new_policy.policy_version:
+            with contextlib.suppress(sqlite3.Error, OSError):
+                await self.evidence.append(
+                    EvidenceInput(
+                        kind="admin",
+                        identity=actor,
+                        decision="allow",
+                        reason="policy.reloaded",
+                        findings=[f"old:{old_ver}", f"new:{new_policy.policy_version}"],
+                        policy_version=new_policy.policy_version,
+                        mode=self.config.mode,
+                    )
+                )
+            await self._broadcast_tools_changed()
+        return new_policy.policy_version
 
     @property
     def requires_http_auth(self) -> bool:
@@ -570,6 +664,7 @@ class GatewayServer:
                 raw_run_token,
                 self._run_token_secret,
                 expected_identity=identity.id,
+                revocation_store=self._jti_revocations,
             )
             if raw_run_token is not None
             else None
@@ -713,6 +808,8 @@ class GatewayServer:
         return self._tier_is_closed(trust_tier)
 
     async def _broadcast_tools_changed(self) -> None:
+        with contextlib.suppress(Exception):
+            await self._subscription_bus.publish(ToolsListChanged())
         for conn in list(self._connections):
             try:
                 session = ServerSession(cast(Any, None), conn)
@@ -1361,6 +1458,30 @@ class GatewayServer:
                             run_prov.fingerprints,
                             shingle_threshold=self._runs_cfg.shingle_threshold,
                         )
+                        if (
+                            not flow_res.flow_match
+                            and self._runs_cfg.fragment_buffer_enabled
+                            and bool(tags & _SINK_TAGS)
+                            and run_ctx.run_id is not None
+                        ):
+                            recent_frags: list[str] = []
+                            if hasattr(self.runs, "get_egress_fragments"):
+                                with contextlib.suppress(Exception):
+                                    recent_frags = await self.runs.get_egress_fragments(
+                                        run_ctx.run_id,
+                                        max_calls=self._runs_cfg.fragment_buffer_calls,
+                                    )
+                            else:
+                                recent_frags = list(self._fragment_fallback.get(run_ctx.run_id, ()))
+                            frag_res = check_fragmented_flow(
+                                recent_frags,
+                                arguments,
+                                run_prov.fingerprints,
+                                shingle_threshold=self._runs_cfg.shingle_threshold,
+                            )
+                            if frag_res.flow_match:
+                                flow_res = frag_res
+                                findings_list.append("flow_fragment_buffer")
                         if flow_res.flow_match:
                             findings_list.append("flow_match")
                             self._telemetry.record_inspector_hit(
@@ -1456,6 +1577,76 @@ class GatewayServer:
                         telemetry_state=state,
                     )
                     return _error_result(_format_denial(decision))
+
+                # Optional async semantic / LLM judge tier (off by default, KB-01 mitigation).
+                if (
+                    self._semantic_judge is not None
+                    and bool(tags & _SINK_TAGS)
+                    and not flow_res.flow_match
+                    and run_ctx.run_id is not None
+                    and ("private" in run_labels_set or run_ctx.run_id in self._semantic_excerpts)
+                ):
+                    excerpts = list(self._semantic_excerpts.get(run_ctx.run_id, ()))
+                    if excerpts:
+                        arg_flat = json.dumps(extract_leaf_fields(arguments), sort_keys=True)
+                        try:
+                            sem_res = await asyncio.wait_for(
+                                self._semantic_judge.evaluate(
+                                    run_id=run_ctx.run_id,
+                                    server=alias,
+                                    tool=original_tool,
+                                    labeled_excerpts=excerpts,
+                                    arguments_text=arg_flat,
+                                ),
+                                timeout=self._inspection_cfg.semantic_judge_timeout_s,
+                            )
+                        except Exception as sem_exc:
+                            logger.warning(
+                                "Semantic judge failed (deterministic core intact): %s", sem_exc
+                            )
+                            findings_list.append("semantic_judge:error")
+                        else:
+                            if sem_res.flagged:
+                                findings_list.append(
+                                    f"semantic_judge:{sem_res.model}:{sem_res.score}"
+                                )
+                                sem_act = self._inspection_cfg.semantic_judge_action
+                                if mode == "audit" or sem_act == "audit":
+                                    pin_would_deny = True
+                                elif mode == "enforce" and sem_act == "deny":
+                                    sem_dec = Decision(
+                                        verdict="deny",
+                                        reason="deny.semantic_judge",
+                                        rule_id="semantic-judge",
+                                    )
+                                    await self._record_call(
+                                        run_ctx=run_ctx,
+                                        server=alias,
+                                        tool=original_tool,
+                                        args_hash=args_hash,
+                                        labels=sorted(run_labels_set) or None,
+                                        findings=findings_list,
+                                        decision="deny",
+                                        reason=sem_dec.reason,
+                                        rule_id=sem_dec.rule_id,
+                                        policy_version=policy_ver,
+                                        mode=mode,
+                                        would_deny=False,
+                                        start_time=t0,
+                                        trust_tier=trust_tier,
+                                        telemetry_state=state,
+                                    )
+                                    return _error_result(_format_denial(sem_dec))
+                                elif (
+                                    mode == "enforce"
+                                    and sem_act == "ask"
+                                    and decision.verdict == "allow"
+                                ):
+                                    decision = Decision(
+                                        verdict="ask",
+                                        reason="ask.semantic_judge",
+                                        rule_id="semantic-judge",
+                                    )
 
             if decision.verdict == "ask":
                 preview = redact_args_preview(arguments)
@@ -1686,9 +1877,36 @@ class GatewayServer:
                         fingerprints=fp,
                     )
                     run_labels_set = run_labels_set | added_labels
+                    if self._semantic_judge is not None and res_insp.extracted_text:
+                        buf = self._semantic_excerpts.setdefault(run_ctx.run_id, deque(maxlen=8))
+                        buf.append(res_insp.extracted_text[:1024])
                 except (sqlite3.Error, OSError) as exc:
                     logger.warning("RunStore write error for run_id=%s: %s", run_ctx.run_id, exc)
                     findings_list.append("run_store_unavailable")
+
+            if (
+                self._runs_cfg.fragment_buffer_enabled
+                and bool(tags & _SINK_TAGS)
+                and run_ctx.run_id is not None
+                and not run_store_degraded
+            ):
+                leaf_fields = extract_leaf_fields(arguments)
+                if leaf_fields:
+                    frag_json = json.dumps(leaf_fields, sort_keys=True, separators=(",", ":"))
+                    if hasattr(self.runs, "record_egress_fragment"):
+                        with contextlib.suppress(Exception):
+                            await self.runs.record_egress_fragment(
+                                run_ctx.run_id,
+                                frag_json,
+                                max_calls=self._runs_cfg.fragment_buffer_calls,
+                                max_chars=self._runs_cfg.fragment_buffer_chars,
+                            )
+                    else:
+                        fbuf = self._fragment_fallback.setdefault(
+                            run_ctx.run_id,
+                            deque(maxlen=self._runs_cfg.fragment_buffer_calls),
+                        )
+                        fbuf.append(frag_json[: self._runs_cfg.fragment_buffer_chars])
 
         recorded = await self._record_call(
             run_ctx=run_ctx,
@@ -1719,6 +1937,30 @@ class GatewayServer:
         self._track_session(ctx)
         return types.ListResourcesResult(resources=[])
 
+    async def _on_read_resource(
+        self,
+        ctx: ServerRequestContext[None],
+        params: types.ReadResourceRequestParams,
+    ) -> types.ReadResourceResult:
+        self._track_session(ctx)
+        run_ctx, _ = await self._resolve_context(ctx, params_meta=params.meta, increment_call=False)
+        with contextlib.suppress(sqlite3.Error, OSError):
+            await self.evidence.append(
+                EvidenceInput(
+                    kind="call",
+                    request_id=run_ctx.request_id,
+                    run_id=run_ctx.run_id,
+                    binding=run_ctx.binding,
+                    identity=run_ctx.identity,
+                    tool=f"resources/read:{params.uri}",
+                    decision="deny",
+                    reason="deny.resources_disabled",
+                    policy_version=self.policy.policy_version,
+                    mode=self.config.mode,
+                )
+            )
+        raise MCPError(types.INVALID_REQUEST, "[mcpgw] deny: deny.resources_disabled")
+
     async def _on_list_prompts(
         self,
         ctx: ServerRequestContext[None],
@@ -1726,6 +1968,50 @@ class GatewayServer:
     ) -> types.ListPromptsResult:
         self._track_session(ctx)
         return types.ListPromptsResult(prompts=[])
+
+    async def _on_get_prompt(
+        self,
+        ctx: ServerRequestContext[None],
+        params: types.GetPromptRequestParams,
+    ) -> types.GetPromptResult:
+        self._track_session(ctx)
+        run_ctx, _ = await self._resolve_context(ctx, params_meta=params.meta, increment_call=False)
+        with contextlib.suppress(sqlite3.Error, OSError):
+            await self.evidence.append(
+                EvidenceInput(
+                    kind="call",
+                    request_id=run_ctx.request_id,
+                    run_id=run_ctx.run_id,
+                    binding=run_ctx.binding,
+                    identity=run_ctx.identity,
+                    tool=f"prompts/get:{params.name}",
+                    decision="deny",
+                    reason="deny.prompts_disabled",
+                    policy_version=self.policy.policy_version,
+                    mode=self.config.mode,
+                )
+            )
+        raise MCPError(types.INVALID_REQUEST, "[mcpgw] deny: deny.prompts_disabled")
+
+    async def _handle_sighup_reload(self) -> None:
+        try:
+            ver = await self.reload_policy(actor="sighup")
+            logger.info("Reloaded policy via SIGHUP (version=%s)", ver)
+        except Exception as exc:
+            logger.warning("SIGHUP policy reload failed (keeping active policy): %s", exc)
+
+    async def _periodic_policy_watch_loop(self) -> None:
+        interval = max(0.5, self.config.policy_reload_interval_s)
+        while True:
+            await asyncio.sleep(interval)
+            if self._policy_path is None:
+                continue
+            try:
+                cur_mtime = self._policy_path.stat().st_mtime_ns
+                if self._policy_mtime_ns is None or cur_mtime != self._policy_mtime_ns:
+                    await self.reload_policy(actor="hot_reload")
+            except Exception as exc:
+                logger.warning("Policy hot-reload failed (keeping active policy): %s", exc)
 
     async def _periodic_refresh_loop(self) -> None:
         interval = self.config.effective_refresh_interval_s
@@ -1781,14 +2067,30 @@ class GatewayServer:
                 self._periodic_langfuse_flush_loop(),
                 name="mcpgw-langfuse-flush",
             )
+        if self.config.policy_hot_reload and self._policy_path is not None:
+            self._policy_watch_task = asyncio.create_task(
+                self._periodic_policy_watch_loop(),
+                name="mcpgw-policy-watch",
+            )
+        if hasattr(signal, "SIGHUP"):
+            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                loop = asyncio.get_running_loop()
+                loop.add_signal_handler(
+                    signal.SIGHUP,
+                    lambda: asyncio.create_task(self._handle_sighup_reload()),
+                )
         try:
             yield self
         finally:
+            if hasattr(signal, "SIGHUP"):
+                with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                    asyncio.get_running_loop().remove_signal_handler(signal.SIGHUP)
             for task in (
                 self._refresh_task,
                 self._health_task,
                 self._checkpoint_task,
                 self._langfuse_flush_task,
+                self._policy_watch_task,
             ):
                 if task is not None:
                     task.cancel()
@@ -1798,6 +2100,7 @@ class GatewayServer:
             self._health_task = None
             self._checkpoint_task = None
             self._langfuse_flush_task = None
+            self._policy_watch_task = None
             await self._maybe_checkpoint(force=True)
             if self._langfuse is not None:
                 with contextlib.suppress(Exception):
@@ -1823,7 +2126,12 @@ class GatewayServer:
 
     def build_http_app(self, *, host: str = "127.0.0.1") -> Any:
         """Build the Starlette Streamable HTTP app with control, admin, and Bearer auth."""
-        app = self.server.streamable_http_app(streamable_http_path="/mcp", host=host)
+        app = self.server.streamable_http_app(
+            streamable_http_path="/mcp",
+            host=host,
+            stateless_http=self.config.listen.stateless_http,
+            json_response=self.config.listen.json_response,
+        )
         app.routes[:0] = build_admin_routes(self)
         app.add_middleware(_BearerAuthMiddleware, gateway=self)
         return app

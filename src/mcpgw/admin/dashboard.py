@@ -97,12 +97,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <body>
   <header>
     <div>
-      <h1>mcpgw Read-Only Control Plane</h1>
+      <h1>mcpgw Control Plane</h1>
       <div class="status-note" id="metaLine">Waiting for data...</div>
     </div>
     <div class="controls">
       <input id="tokenInput" type="password" placeholder="Optional Bearer token"
              aria-label="Bearer token">
+      <button id="reloadPolicyBtn" type="button">Reload Policy</button>
       <button id="refreshBtn" type="button">Refresh</button>
     </div>
   </header>
@@ -154,7 +155,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <div tabindex="0" role="region" aria-labelledby="approvalsHeading" class="table-wrapper">
         <table>
           <thead>
-            <tr><th>ID</th><th>Identity</th><th>Tool</th><th>Status</th><th>Scope</th></tr>
+            <tr><th>ID</th><th>Identity</th><th>Tool</th><th>Status</th><th>Scope</th><th>Action</th></tr>
           </thead>
           <tbody id="approvalsBody"></tbody>
         </table>
@@ -178,7 +179,15 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   <script nonce="__NONCE__">
     const tokenInput = document.getElementById("tokenInput");
     const refreshBtn = document.getElementById("refreshBtn");
+    const reloadPolicyBtn = document.getElementById("reloadPolicyBtn");
     const metaLine = document.getElementById("metaLine");
+
+    function authHeaders() {
+      const headers = {};
+      const tok = tokenInput.value.trim();
+      if (tok) headers["Authorization"] = "Bearer " + tok;
+      return headers;
+    }
 
     function renderRows(tbodyId, rows, colKeys) {
       const tbody = document.getElementById(tbodyId);
@@ -195,12 +204,78 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
-    async function loadDashboard() {
-      const headers = {};
-      const tok = tokenInput.value.trim();
-      if (tok) headers["Authorization"] = "Bearer " + tok;
+    async function decideApproval(id, action, scope) {
+      const headers = authHeaders();
+      headers["Content-Type"] = "application/json";
       try {
-        const resp = await fetch("/admin/api/overview", { headers });
+        const resp = await fetch("/admin/api/approvals/" + encodeURIComponent(id) + "/" + action, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ scope: scope || "call" }),
+        });
+        if (!resp.ok) {
+          metaLine.textContent = "Approval action failed (" + resp.status + ")";
+          return;
+        }
+        await loadDashboard();
+      } catch (err) {
+        metaLine.textContent = "Approval action failed";
+      }
+    }
+
+    function renderApprovals(rows) {
+      const tbody = document.getElementById("approvalsBody");
+      tbody.replaceChildren();
+      for (const item of rows) {
+        const tr = document.createElement("tr");
+        ["id", "identity", "exposed", "status", "scope"].forEach((key, idx) => {
+          const cell = document.createElement(idx === 0 ? "th" : "td");
+          const val = item[key];
+          cell.textContent = val === null || val === undefined ? "-" : String(val);
+          tr.appendChild(cell);
+        });
+        const actionCell = document.createElement("td");
+        if (item.status === "pending") {
+          const approveBtn = document.createElement("button");
+          approveBtn.type = "button";
+          approveBtn.textContent = "Approve";
+          approveBtn.addEventListener("click", () => decideApproval(item.id, "approve", "call"));
+          const denyBtn = document.createElement("button");
+          denyBtn.type = "button";
+          denyBtn.textContent = "Deny";
+          denyBtn.addEventListener("click", () => decideApproval(item.id, "deny", "call"));
+          actionCell.appendChild(approveBtn);
+          actionCell.appendChild(document.createTextNode(" "));
+          actionCell.appendChild(denyBtn);
+        } else {
+          actionCell.textContent = item.decided_by ? "by " + item.decided_by : "-";
+        }
+        tr.appendChild(actionCell);
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function reloadPolicy() {
+      try {
+        const resp = await fetch("/admin/api/policy/reload", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        if (!resp.ok) {
+          metaLine.textContent = "Policy reload failed (" + resp.status + ")";
+          return;
+        }
+        const data = await resp.json();
+        metaLine.textContent = "Reloaded policy version " + data.policy_version;
+        await loadDashboard();
+      } catch (err) {
+        metaLine.textContent = "Policy reload failed";
+      }
+    }
+
+    async function loadDashboard() {
+      try {
+        const resp = await fetch("/admin/api/overview", { headers: authHeaders() });
         if (!resp.ok) {
           metaLine.textContent = "Authentication or API error (" + resp.status + ")";
           return;
@@ -222,10 +297,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           "pinsBody", data.pins,
           ["exposed", "status", "last_finding_severity", "approved_by"]
         );
-        renderRows(
-          "approvalsBody", data.approvals,
-          ["id", "identity", "exposed", "status", "scope"]
-        );
+        renderApprovals(data.approvals);
         renderRows(
           "decisionsBody", data.decisions,
           ["seq", "identity", "target", "binding", "decision", "reason"]
@@ -236,6 +308,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     refreshBtn.addEventListener("click", loadDashboard);
+    reloadPolicyBtn.addEventListener("click", reloadPolicy);
     loadDashboard();
   </script>
 </body>

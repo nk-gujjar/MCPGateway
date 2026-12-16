@@ -26,6 +26,11 @@ from mcp.shared.exceptions import MCPError
 
 from mcpgw.creds.store import CredentialStore
 from mcpgw.edge.errors import UpstreamError, UpstreamTimeout, UpstreamUnavailable
+from mcpgw.edge.network import (
+    PinnedAsyncHTTPTransport,
+    build_upstream_ssl_context,
+    validate_upstream_url,
+)
 from mcpgw.registry.config import ServerConfig
 
 _STRIPPED_ENV_KEYS = frozenset(
@@ -90,11 +95,17 @@ def _map_mcp_error(alias: str, exc: MCPError) -> UpstreamError:
 class _BaseUpstream:
     """Shared session call/list/notification plumbing for stdio and HTTP upstreams."""
 
-    def __init__(self, config: ServerConfig) -> None:
+    def __init__(
+        self,
+        config: ServerConfig,
+        *,
+        on_security_event: Callable[[str, str, str], Awaitable[None] | None] | None = None,
+    ) -> None:
         self.config = config
         self.alias = config.alias
         self.timeout_s = config.timeout_s
         self.on_tools_changed: Callable[[], Awaitable[None] | None] | None = None
+        self.on_security_event = on_security_event
         self._logger = logging.getLogger(f"mcpgw.upstream.{self.alias}")
         self._session: ClientSession | None = None
         self._healthy = False
@@ -103,6 +114,55 @@ class _BaseUpstream:
         self._closing = False
         self._supervisor_task: asyncio.Task[None] | None = None
         self._notify_tasks: set[asyncio.Task[None]] = set()
+
+    def _emit_security_event(self, kind: str, detail: str) -> None:
+        cb = self.on_security_event
+        if cb is None:
+            return
+        try:
+            res = cb(self.alias, kind, detail)
+            if res is not None:
+                task = asyncio.create_task(self._await_security_cb(res))
+                self._notify_tasks.add(task)
+                task.add_done_callback(self._notify_tasks.discard)
+        except Exception as exc:
+            self._logger.warning("on_security_event hook failed: %s", exc)
+
+    async def _await_security_cb(self, coro: Awaitable[None]) -> None:
+        try:
+            await coro
+        except Exception as exc:
+            self._logger.warning("on_security_event async hook failed: %s", exc)
+
+    async def _guarded_sampling_callback(
+        self,
+        context: Any,
+        params: types.CreateMessageRequestParams,
+    ) -> types.CreateMessageResult | types.CreateMessageResultWithTools | types.ErrorData:
+        self._emit_security_event(
+            "sampling/createMessage",
+            f"blocked={not self.config.allow_sampling}",
+        )
+        return types.ErrorData(
+            code=types.INVALID_REQUEST,
+            message="[mcpgw] deny: deny.sampling_blocked (server-initiated sampling is disabled)",
+        )
+
+    async def _guarded_elicitation_callback(
+        self,
+        context: Any,
+        params: types.ElicitRequestParams,
+    ) -> types.ElicitResult | types.ErrorData:
+        self._emit_security_event(
+            "elicitation/create",
+            f"blocked={not self.config.allow_elicitation}",
+        )
+        return types.ErrorData(
+            code=types.INVALID_REQUEST,
+            message=(
+                "[mcpgw] deny: deny.elicitation_blocked (server-initiated elicitation is disabled)"
+            ),
+        )
 
     def _on_message(self, message: Any) -> None:
         if isinstance(message, types.ToolListChangedNotification):
@@ -295,12 +355,18 @@ class _BaseUpstream:
 class StdioUpstream(_BaseUpstream):
     """Supervised stdio MCP upstream with stderr logging and bounded restart backoff."""
 
-    def __init__(self, config: ServerConfig, *, cwd: Path | None = None) -> None:
+    def __init__(
+        self,
+        config: ServerConfig,
+        *,
+        cwd: Path | None = None,
+        on_security_event: Callable[[str, str, str], Awaitable[None] | None] | None = None,
+    ) -> None:
         if config.transport != "stdio" or not config.command:
             raise ValueError(
                 f"StdioUpstream requires transport='stdio' and command ({config.alias})"
             )
-        super().__init__(config)
+        super().__init__(config, on_security_event=on_security_event)
         self._cwd = cwd
 
     def _resolve_command_and_env(self) -> tuple[str, dict[str, str]]:
@@ -362,6 +428,8 @@ class StdioUpstream(_BaseUpstream):
                 ClientSession(
                     read_stream,
                     write_stream,
+                    sampling_callback=self._guarded_sampling_callback,
+                    elicitation_callback=self._guarded_elicitation_callback,
                     message_handler=_message_handler,
                 ) as session,
             ):
@@ -390,21 +458,31 @@ class StdioUpstream(_BaseUpstream):
 
 
 class HttpUpstream(_BaseUpstream):
-    """Streamable HTTP MCP upstream connector with connection reuse & credential broker."""
+    """Streamable HTTP MCP upstream connector with SSRF, TLS pinning & credential broker."""
 
     def __init__(
         self,
         config: ServerConfig,
         *,
         credentials: CredentialStore | None = None,
+        on_security_event: Callable[[str, str, str], Awaitable[None] | None] | None = None,
     ) -> None:
         if config.transport != "http" or not config.url:
             raise ValueError(f"HttpUpstream requires transport='http' and url ({config.alias})")
-        super().__init__(config)
+        super().__init__(config, on_security_event=on_security_event)
         self._url = config.url
         self._credentials = credentials
 
-    async def _inject_brokered_headers(self, request: httpx2.Request) -> None:
+    def _validate_target_url(self, url: str) -> None:
+        validate_upstream_url(
+            url,
+            ssrf_protection=self.config.ssrf_protection,
+            allow_private_networks=self.config.allow_private_networks,
+            allow_loopback=self.config.allow_loopback,
+        )
+
+    async def _prepare_outbound_request(self, request: httpx2.Request) -> None:
+        self._validate_target_url(str(request.url))
         # Never forward any ambient/client auth headers; inject only brokered headers.
         for hdr in ("authorization", "proxy-authorization", "cookie", "x-mcpgw-run-token"):
             request.headers.pop(hdr, None)
@@ -414,19 +492,34 @@ class HttpUpstream(_BaseUpstream):
                 request.headers[k] = v
 
     async def _run_session_once(self, on_connected: Callable[[], None]) -> None:
+        self._validate_target_url(self._url)
         trust_env = not _is_loopback_url(self._url)
+        verify = build_upstream_ssl_context(
+            verify_tls=self.config.verify_tls,
+            ca_bundle_path=self.config.ca_bundle_path,
+        )
+        transport: httpx2.AsyncBaseTransport | None = None
+        if self.config.tls_pin_sha256:
+            transport = PinnedAsyncHTTPTransport(
+                tls_pin_sha256=self.config.tls_pin_sha256,
+                verify=verify,
+                trust_env=trust_env,
+            )
 
         async def _message_handler(message: Any) -> None:
             self._on_message(message)
 
         async with AsyncExitStack() as stack:
-            http_client = await stack.enter_async_context(
-                httpx2.AsyncClient(
-                    trust_env=trust_env,
-                    event_hooks={"request": [self._inject_brokered_headers]},
-                    timeout=httpx2.Timeout(self.timeout_s, read=max(300.0, self.timeout_s)),
-                )
-            )
+            client_kwargs: dict[str, Any] = {
+                "trust_env": trust_env,
+                "verify": verify,
+                "follow_redirects": False,
+                "event_hooks": {"request": [self._prepare_outbound_request]},
+                "timeout": httpx2.Timeout(self.timeout_s, read=max(300.0, self.timeout_s)),
+            }
+            if transport is not None:
+                client_kwargs["transport"] = transport
+            http_client = await stack.enter_async_context(httpx2.AsyncClient(**client_kwargs))
             streams = await stack.enter_async_context(
                 streamable_http_client(self._url, http_client=http_client)
             )
@@ -435,6 +528,8 @@ class HttpUpstream(_BaseUpstream):
                 ClientSession(
                     read_stream,
                     write_stream,
+                    sampling_callback=self._guarded_sampling_callback,
+                    elicitation_callback=self._guarded_elicitation_callback,
                     message_handler=_message_handler,
                 )
             )
@@ -460,8 +555,9 @@ def create_upstream(
     *,
     cwd: Path | None = None,
     credentials: CredentialStore | None = None,
+    on_security_event: Callable[[str, str, str], Awaitable[None] | None] | None = None,
 ) -> StdioUpstream | HttpUpstream:
     """Instantiate the appropriate Upstream connector from a ServerConfig."""
     if config.transport == "stdio":
-        return StdioUpstream(config, cwd=cwd)
-    return HttpUpstream(config, credentials=credentials)
+        return StdioUpstream(config, cwd=cwd, on_security_event=on_security_event)
+    return HttpUpstream(config, credentials=credentials, on_security_event=on_security_event)

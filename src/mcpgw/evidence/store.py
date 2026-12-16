@@ -7,7 +7,7 @@ import json
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -167,6 +167,52 @@ class EvidenceRow:
         out["prev_hash"] = self.prev_hash
         out["record_hash"] = self.record_hash
         return out
+
+    def to_otlp_log_record(self) -> dict[str, Any]:
+        """Return an OTLP JSON LogRecord suitable for SIEM / OTel Collector ingestion."""
+        try:
+            dt = datetime.fromisoformat(self.ts)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            time_unix_nano = str(int(dt.timestamp() * 1_000_000_000))
+        except ValueError:
+            time_unix_nano = "0"
+
+        severity_text = "INFO"
+        severity_num = 9
+        if self.decision in ("deny", "error", "quarantine") or self.would_deny:
+            severity_text = "WARN"
+            severity_num = 13
+
+        attrs = [
+            {"key": "mcpgw.seq", "value": {"intValue": str(self.seq)}},
+            {"key": "mcpgw.kind", "value": {"stringValue": self.kind}},
+            {"key": "mcpgw.record_hash", "value": {"stringValue": self.record_hash}},
+            {"key": "mcpgw.prev_hash", "value": {"stringValue": self.prev_hash}},
+            {"key": "mcpgw.would_deny", "value": {"boolValue": bool(self.would_deny)}},
+        ]
+        for k, v in (
+            ("mcpgw.identity", self.identity),
+            ("mcpgw.run_id", self.run_id),
+            ("mcpgw.binding", self.binding),
+            ("mcpgw.server", self.server),
+            ("mcpgw.tool", self.tool),
+            ("mcpgw.decision", self.decision),
+            ("mcpgw.reason", self.reason),
+            ("mcpgw.rule_id", self.rule_id),
+            ("mcpgw.mode", self.mode),
+            ("mcpgw.policy_version", self.policy_version),
+        ):
+            if v is not None:
+                attrs.append({"key": k, "value": {"stringValue": str(v)}})
+
+        return {
+            "timeUnixNano": time_unix_nano,
+            "severityNumber": severity_num,
+            "severityText": severity_text,
+            "body": {"stringValue": canonical_json(self.to_export_dict())},
+            "attributes": attrs,
+        }
 
 
 @dataclass(frozen=True)
@@ -559,6 +605,70 @@ class EvidenceStore:
         if include_checkpoints:
             for cp in self.list_checkpoints():
                 yield canonical_json(cp.to_export_dict())
+
+    def iter_otlp_payload(
+        self,
+        *,
+        after_seq: int = 0,
+        service_name: str = "mcpgw",
+    ) -> dict[str, Any]:
+        """Build an OTLP/JSON ``ExportLogsServiceRequest`` envelope for SIEM export."""
+        cur = self._conn.execute(
+            """
+            SELECT seq, schema_version, prev_hash, record_hash, ts,
+                   request_id, run_id, binding, identity, kind,
+                   server, tool, args_hash, labels, findings,
+                   decision, reason, rule_id, policy_version, mode,
+                   would_deny, latency_ms
+            FROM evidence
+            WHERE seq > ?
+            ORDER BY seq ASC
+            """,
+            (after_seq,),
+        )
+        log_records = [_row_from_tuple(raw).to_otlp_log_record() for raw in cur]
+        return {
+            "resourceLogs": [
+                {
+                    "resource": {
+                        "attributes": [
+                            {"key": "service.name", "value": {"stringValue": service_name}}
+                        ]
+                    },
+                    "scopeLogs": [
+                        {
+                            "scope": {"name": "mcpgw.evidence", "version": "1.0.0"},
+                            "logRecords": log_records,
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def prune_older_than(self, retention_days: int) -> int:
+        """Delete evidence rows older than ``retention_days`` while preserving latest chain tail."""
+        if retention_days <= 0:
+            raise ValueError("retention_days must be positive")
+        cutoff = (datetime.now(tz=UTC) - timedelta(days=retention_days)).isoformat()
+        cur = self._conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        try:
+            # Keep at least the latest row so prev_hash continuity is preserved for new appends.
+            latest = cur.execute("SELECT MAX(seq) FROM evidence").fetchone()
+            max_seq = int(latest[0]) if latest and latest[0] is not None else 0
+            if max_seq <= 1:
+                self._conn.commit()
+                return 0
+            cur.execute(
+                "DELETE FROM evidence WHERE ts < ? AND seq < ?",
+                (cutoff, max_seq),
+            )
+            deleted = cur.rowcount if cur.rowcount is not None and cur.rowcount > 0 else 0
+            self._conn.commit()
+            return deleted
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def verify_chain(
         self,
