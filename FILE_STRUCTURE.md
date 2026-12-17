@@ -30,6 +30,7 @@ MCPGateway/
 │       └── phase-7.md              # Phase 7 + full MCPSecBench security & benign replay report (Markdown)
 ├── config/                         # Gateway & policy YAML configs
 │   ├── gateway.desktop.yaml        # Claude Desktop (macOS) gateway config
+│   ├── gateway.docker.yaml         # Docker Compose HTTP upstream & Postgres/Redis config
 │   ├── gateway.yaml                # Sample gateway configuration
 │   └── policy.yaml                 # Sample policy configuration
 ├── deploy/
@@ -207,6 +208,7 @@ MCPGateway/
 |---|---|
 | `config/.gitkeep` | Placeholder marker in git. |
 | `config/gateway.desktop.yaml` | Local macOS Claude Desktop gateway configuration (`enforce` mode with absolute paths). |
+| `config/gateway.docker.yaml` | Docker Compose gateway configuration using HTTP upstreams (`allow_private_networks: true`), Postgres, and Redis. |
 | `config/gateway.yaml` | Sample gateway configuration aggregating `fs` (sandbox), `time`, and `memory` over stdio. |
 | `config/policy.yaml` | Sample policy configuration (allow `fs` reads/lists/gets and `time`, deny `fs` writes, block `definition_severity_gte: high`, agent rate limits). |
 
@@ -314,4 +316,5 @@ MCPGateway/
 - `*.db`, `*.db-wal`, `*.db-shm` — Local SQLite databases.
 - `.env` — Local untracked environment file for Langfuse and signing passphrase credentials.
 - `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `__pycache__/`, `.coverage` — Local tool caches.
+- `notes/` — Local untracked notes folder (ignored by git).
 

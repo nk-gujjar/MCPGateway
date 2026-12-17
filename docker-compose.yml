@@ -25,9 +25,16 @@ services:
   sample-upstream:
     build: .
     entrypoint: ["python", "-m", "testfleet.adversarial.collide"]
-    command: ["--transport", "http", "--host", "0.0.0.0", "--port", "9001"]
+    command: ["--http", "--host", "0.0.0.0", "--port", "9001"]
+    volumes:
+      - ./testfleet:/app/testfleet:ro
     expose:
       - "9001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 9001), timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   mcpgw:
     build: .
@@ -37,7 +44,7 @@ services:
       redis:
         condition: service_healthy
       sample-upstream:
-        condition: service_started
+        condition: service_healthy
     environment:
       MCPGW_KEK: ${MCPGW_KEK:-replace-with-32-byte-prod-kek}
       MCPGW_RUN_TOKEN_SECRET: ${MCPGW_RUN_TOKEN_SECRET:-replace-with-prod-run-token-secret}
@@ -45,7 +52,7 @@ services:
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
     volumes:
-      - ./config/gateway.yaml:/etc/mcpgw/gateway.yaml:ro
+      - ./config/gateway.docker.yaml:/etc/mcpgw/gateway.yaml:ro
       - ./config/policy.yaml:/etc/mcpgw/policy.yaml:ro
     ports:
       - "8787:8787"

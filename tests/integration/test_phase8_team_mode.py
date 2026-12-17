@@ -26,6 +26,7 @@ from mcp.server import Server
 from mcpgw.cli.importer import import_claude_desktop
 from mcpgw.creds import CredentialStore, EnvAesGcmKms
 from mcpgw.edge.gateway import GatewayServer
+from mcpgw.edge.network import validate_upstream_url
 from mcpgw.identity import generate_api_key
 from mcpgw.registry.config import GatewayConfig, load_config
 from mcpgw.storage import (
@@ -523,10 +524,34 @@ def test_container_packaging_and_static_secret_hygiene() -> None:
     repo = Path(__file__).resolve().parents[2]
     dockerfile = (repo / "Dockerfile").read_text(encoding="utf-8")
     compose = (repo / "docker-compose.yml").read_text(encoding="utf-8")
+    compose_data = yaml.safe_load(compose)
 
     assert "USER mcpgw" in dockerfile
     assert "/healthz" in dockerfile
+    assert "LICENSE" in dockerfile
     assert "postgres" in compose and "redis" in compose and "gateway" in compose
+
+    sample_svc = compose_data["services"]["sample-upstream"]
+    assert "./testfleet:/app/testfleet:ro" in sample_svc.get("volumes", [])
+    assert "--http" in sample_svc.get("command", [])
+    assert "--transport" not in sample_svc.get("command", [])
+
+    mcpgw_svc = compose_data["services"]["mcpgw"]
+    assert "./config/gateway.docker.yaml:/etc/mcpgw/gateway.yaml:ro" in mcpgw_svc.get("volumes", [])
+
+    docker_cfg = load_config(repo / "config" / "gateway.docker.yaml")
+    assert docker_cfg.servers
+    for srv in docker_cfg.servers:
+        assert srv.transport == "http"
+        assert srv.allow_private_networks is True
+        assert srv.url is not None
+        assert validate_upstream_url(
+            srv.url,
+            ssrf_protection=srv.ssrf_protection,
+            allow_private_networks=srv.allow_private_networks,
+            allow_loopback=srv.allow_loopback,
+            resolver=lambda _host, _port: ["172.18.0.5"],
+        ) == ["172.18.0.5"]
 
     src_root = repo / "src" / "mcpgw"
     for py_file in src_root.rglob("*.py"):

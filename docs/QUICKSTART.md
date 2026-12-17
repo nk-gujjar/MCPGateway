@@ -106,7 +106,7 @@ uv run mcpgw serve --transport http --config ./config/gateway.yaml --host 127.0.
 MCPGW_KEK="..." MCPGW_RUN_TOKEN_SECRET="..." docker compose up -d --build
 ```
 
-For Kubernetes HA deployment, see the Helm chart in [`deploy/helm/mcpgw/`](../deploy/helm/mcpgw/Chart.yaml).
+`docker-compose.yml` mounts [`config/gateway.docker.yaml`](../config/gateway.docker.yaml), which connects `mcpgw` to Postgres, Redis, and the `sample-upstream` HTTP MCP service (`allow_private_networks: true` for Docker bridge DNS resolution). For Kubernetes HA deployment, see the Helm chart in [`deploy/helm/mcpgw/`](../deploy/helm/mcpgw/Chart.yaml).
 
 ---
 
