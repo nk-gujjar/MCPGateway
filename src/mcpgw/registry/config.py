@@ -19,6 +19,7 @@ _ENV_PLACEHOLDER_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*)
 def _expand_env_vars(value: Any, *, source: Path) -> Any:
     """Recursively expand ``${VAR}`` and ``${VAR:-default}`` placeholders in YAML values."""
     if isinstance(value, str):
+
         def _replace(match: re.Match[str]) -> str:
             var_name = match.group(1)
             default_val = match.group(2)

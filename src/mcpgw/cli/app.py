@@ -858,8 +858,10 @@ def _cmd_doctor(config_path: Path, *, db: Path | None = None, as_json: bool = Fa
 
     cred_refs = [srv for srv in cfg.servers if srv.transport == "http" and srv.credential_ref]
     if cred_refs:
-        raw_storage = str(db) if db is not None else _resolve_storage_path(
-            cfg.storage.url, config_path.parent
+        raw_storage = (
+            str(db)
+            if db is not None
+            else _resolve_storage_path(cfg.storage.url, config_path.parent)
         )
         kek_env = cfg.credentials.kek_env if cfg.credentials is not None else "MCPGW_KEK"
         key_id = cfg.credentials.default_key_id if cfg.credentials is not None else "kek-v1"
