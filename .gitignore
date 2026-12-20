@@ -22,3 +22,4 @@ testfleet/scratch-repo/
 *.key
 *.pub
 .DS_Store
+notes/

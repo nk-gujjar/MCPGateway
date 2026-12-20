@@ -520,16 +520,22 @@ async def test_claude_desktop_imported_config_serves_tools(tmp_path: Path) -> No
         assert any(t.name.startswith("collide__") for t in tools)
 
 
-def test_container_packaging_and_static_secret_hygiene() -> None:
+def test_container_packaging_and_static_secret_hygiene(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = Path(__file__).resolve().parents[2]
     dockerfile = (repo / "Dockerfile").read_text(encoding="utf-8")
     compose = (repo / "docker-compose.yml").read_text(encoding="utf-8")
+    docker_yaml_text = (repo / "config" / "gateway.docker.yaml").read_text(encoding="utf-8")
     compose_data = yaml.safe_load(compose)
 
     assert "USER mcpgw" in dockerfile
     assert "/healthz" in dockerfile
     assert "LICENSE" in dockerfile
     assert "postgres" in compose and "redis" in compose and "gateway" in compose
+    assert "mcpgw-dev-password" not in compose
+    assert "mcpgw-dev-password" not in docker_yaml_text
+    assert "replace-with-" not in compose
 
     sample_svc = compose_data["services"]["sample-upstream"]
     assert "./testfleet:/app/testfleet:ro" in sample_svc.get("volumes", [])
@@ -539,19 +545,25 @@ def test_container_packaging_and_static_secret_hygiene() -> None:
     mcpgw_svc = compose_data["services"]["mcpgw"]
     assert "./config/gateway.docker.yaml:/etc/mcpgw/gateway.yaml:ro" in mcpgw_svc.get("volumes", [])
 
+    monkeypatch.setenv("DATABASE_URL", "postgresql://mcpgw:test-pass@postgres:5432/mcpgw")
+    monkeypatch.setenv("REDIS_URL", "redis://redis:6379/0")
+    monkeypatch.setenv("MCPGW_ADMIN_KEY_HASH", "sha256:" + ("a" * 64))
     docker_cfg = load_config(repo / "config" / "gateway.docker.yaml")
     assert docker_cfg.servers
     for srv in docker_cfg.servers:
         assert srv.transport == "http"
-        assert srv.allow_private_networks is True
         assert srv.url is not None
-        assert validate_upstream_url(
-            srv.url,
-            ssrf_protection=srv.ssrf_protection,
-            allow_private_networks=srv.allow_private_networks,
-            allow_loopback=srv.allow_loopback,
-            resolver=lambda _host, _port: ["172.18.0.5"],
-        ) == ["172.18.0.5"]
+        if srv.allow_private_networks:
+            assert validate_upstream_url(
+                srv.url,
+                ssrf_protection=srv.ssrf_protection,
+                allow_private_networks=srv.allow_private_networks,
+                allow_loopback=srv.allow_loopback,
+                resolver=lambda _host, _port: ["172.18.0.5"],
+            ) == ["172.18.0.5"]
+        else:
+            assert srv.url.startswith("https://")
+            assert srv.ssrf_protection is True
 
     src_root = repo / "src" / "mcpgw"
     for py_file in src_root.rglob("*.py"):

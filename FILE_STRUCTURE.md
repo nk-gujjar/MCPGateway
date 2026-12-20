@@ -68,6 +68,7 @@ MCPGateway/
 │   ├── perf/                       # Performance & corpus accuracy tests
 │   └── unit/                       # Pure unit, Hypothesis property & fuzz tests
 ├── .dockerignore                   # Docker build context exclusions
+├── .env.example                    # Safe secret-free environment variable template for Compose/gateway
 ├── AGENTS.md                       # Workspace rule to keep FILE_STRUCTURE.md updated
 ├── CHANGELOG.md                    # Phase-by-phase changelog
 ├── CONTRIBUTING.md                 # Contribution guidelines, pure-core rules & PR checklist
@@ -257,6 +258,7 @@ MCPGateway/
 | `tests/unit/test_phase6_evidence_obs.py` | Phase 6 unit tests for `mcpgw keys init`, sign/verify roundtrip, full tamper matrix, key rotation, schema migration, deterministic JSONL export, OTel/Langfuse correlation, and telemetry hygiene scrubbing. |
 | `tests/unit/test_phase7_bench.py` | Phase 7 unit tests for stub gateways (pass-through vs deny-all), baseline `off`-mode scenario validity checks, seed determinism, metrics calculation, Markdown report golden format, secret-scrubbing recorder/replayer, and public adapters. |
 | `tests/unit/test_phase8_security_and_storage.py` | Phase 8 unit & security tests: OAuth JWT matrix, JWKS refresh, run tokens, AES-GCM credential broker & CLI rotation, concurrent SQLAlchemy/Redis stores, Claude Desktop importer, Admin API auth/CSP/XSS, and JSON-RPC fuzzing. |
+| `tests/unit/test_remote_upstream_auth.py` | Unit tests for remote HTTP upstream auth headers (`headers`/`headers_env`/`credential_ref`), strict credential resolution, same-origin `307`/`308` redirect transport, multi-header `mcpgw creds set`, `doctor` auth checks, and Admin API `auth_mode`/`auth_status`. |
 | `tests/unit/test_v1_hardening.py` | v1.0.0 hardening tests: SSRF/DNS rebinding/TLS pinning, API-key & `jti` lifecycle, auto-sink & RBAC, fragment buffer, semantic judge, external checkpoint anchors, OTLP export, `2026-07-28` stateless HTTP, Admin approvals, hot reload, `doctor`, and load smoke. |
 | `tests/integration/__init__.py` | Package marker for integration tests. |
 | `tests/integration/test_benign_fleet.py` | Parametrized `P0-01` tests for all 7 benign servers. |

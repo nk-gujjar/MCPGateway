@@ -1,12 +1,12 @@
 version: 1
-mode: "off"
+mode: "enforce"
 listen:
   host: 0.0.0.0
   port: 8787
 storage:
-  url: "postgresql://mcpgw:mcpgw-dev-password@postgres:5432/mcpgw"
+  url: "${DATABASE_URL}"
   redis:
-    url: "redis://redis:6379/0"
+    url: "${REDIS_URL:-redis://redis:6379/0}"
 policy_file: ./policy.yaml
 servers:
   - alias: collide
@@ -14,3 +14,32 @@ servers:
     url: http://sample-upstream:9001/mcp
     trust_tier: medium
     allow_private_networks: true
+  - alias: github
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    trust_tier: medium
+    allow_private_networks: false
+    credential_ref: github-pat
+    headers:
+      X-MCP-Toolsets: "repos,issues,pull_requests"
+      X-MCP-Readonly: "true"
+control:
+  admin_enabled: true
+  admin_approvals_enabled: true
+  admin_groups: [admins, engineers]
+  # Optional explicit user allowlist (otherwise anyone in admin_groups is allowed):
+  # admin_identities: [admin-user]
+observability:
+  otel_enabled: true
+  service_name: "mcpgw"
+  langfuse_enabled: true
+identities:
+  - id: admin-user
+    groups: [admins]
+    auth:
+      type: api_key
+      key_hash: "${MCPGW_ADMIN_KEY_HASH}"
+      # Optional lifecycle fields:
+      # key_id: "key-2026-12"
+      # expires_at: "2027-01-01T00:00:00Z"
+      # revoked: false

@@ -18,6 +18,7 @@ from mcpgw.approvals.store import ApprovalStore
 from mcpgw.cli.importer import default_claude_desktop_config_path, import_claude_desktop
 from mcpgw.creds.store import CredentialStore, resolve_default_kms
 from mcpgw.edge.gateway import GatewayServer, _resolve_policy_path, _resolve_storage_path
+from mcpgw.edge.network import SENSITIVE_HEADER_NAMES
 from mcpgw.evidence.anchors import load_anchor_records_from_file, verify_against_anchors
 from mcpgw.evidence.keys import generate_ed25519_keypair, load_public_keyring
 from mcpgw.evidence.store import EvidenceInput, EvidenceStore, format_evidence_row
@@ -434,11 +435,37 @@ def build_parser() -> argparse.ArgumentParser:
     creds_parser = subparsers.add_parser("creds", help="Envelope-encrypted credential broker")
     creds_sub = creds_parser.add_subparsers(dest="creds_command", required=True)
 
-    creds_set = creds_sub.add_parser("set", help="Store an encrypted upstream static header secret")
+    creds_set = creds_sub.add_parser(
+        "set", help="Store one or more encrypted upstream static header secrets"
+    )
     creds_set.add_argument("cred_id", help="Credential reference ID (`credential_ref`)")
     creds_set.add_argument("--header", default="Authorization", help="Header name")
     creds_set.add_argument("--value", default=None, help="Header value")
     creds_set.add_argument("--value-env", default=None, help="Read header value from env var")
+    creds_set.add_argument(
+        "--value-stdin",
+        action="store_true",
+        help="Read single header value from stdin (avoids shell history exposure)",
+    )
+    creds_set.add_argument(
+        "--set-header",
+        action="append",
+        default=[],
+        metavar="NAME:VALUE",
+        help="Repeatable 'Header-Name: Value' entry for multi-header credentials",
+    )
+    creds_set.add_argument(
+        "--set-header-env",
+        action="append",
+        default=[],
+        metavar="NAME=ENV_VAR",
+        help="Repeatable 'Header-Name=ENV_VAR' entry reading secret value from environment",
+    )
+    creds_set.add_argument(
+        "--headers-json-stdin",
+        action="store_true",
+        help="Read a JSON object mapping header names to values from stdin",
+    )
     creds_set.add_argument("--db", type=Path, default=None, help="SQLite DB / URL")
     creds_set.add_argument("--config", type=Path, default=None, help="Gateway config YAML")
 
@@ -753,6 +780,30 @@ def _cmd_doctor(config_path: Path, *, db: Path | None = None, as_json: bool = Fa
                         "message": f"HTTP upstream '{srv.alias}' has verify_tls disabled.",
                     }
                 )
+            for hdr_name in srv.headers:
+                if hdr_name.lower() in SENSITIVE_HEADER_NAMES:
+                    checks.append(
+                        {
+                            "severity": "error",
+                            "code": "DOC-PLAINTEXT-AUTH-HEADER",
+                            "message": (
+                                f"HTTP upstream '{srv.alias}' puts sensitive header '{hdr_name}' "
+                                "in plaintext `headers`; use `credential_ref` or `headers_env`."
+                            ),
+                        }
+                    )
+            for hdr_name, env_name in srv.headers_env.items():
+                if not os.environ.get(env_name, "").strip():
+                    checks.append(
+                        {
+                            "severity": "warning",
+                            "code": "DOC-MISSING-ENV-HEADER",
+                            "message": (
+                                f"HTTP upstream '{srv.alias}' header '{hdr_name}' references "
+                                f"unset/empty env var '{env_name}'."
+                            ),
+                        }
+                    )
         if srv.allow_sampling or srv.allow_elicitation:
             checks.append(
                 {
@@ -804,6 +855,58 @@ def _cmd_doctor(config_path: Path, *, db: Path | None = None, as_json: bool = Fa
             known_tools = [(p.server, p.tool) for p in pins.list_pins()]
         finally:
             pins.close()
+
+    cred_refs = [srv for srv in cfg.servers if srv.transport == "http" and srv.credential_ref]
+    if cred_refs:
+        raw_storage = str(db) if db is not None else _resolve_storage_path(
+            cfg.storage.url, config_path.parent
+        )
+        kek_env = cfg.credentials.kek_env if cfg.credentials is not None else "MCPGW_KEK"
+        key_id = cfg.credentials.default_key_id if cfg.credentials is not None else "kek-v1"
+        can_check_creds = "://" in raw_storage or Path(raw_storage).is_file()
+        if can_check_creds:
+            try:
+                cstore = CredentialStore(
+                    raw_storage,
+                    kms=resolve_default_kms(kek_env=kek_env, default_key_id=key_id),
+                    default_key_id=key_id,
+                )
+                try:
+                    for srv in cred_refs:
+                        assert srv.credential_ref is not None
+                        if not cstore.has_credential(srv.credential_ref):
+                            checks.append(
+                                {
+                                    "severity": "warning",
+                                    "code": "DOC-MISSING-CRED-REF",
+                                    "message": (
+                                        f"HTTP upstream '{srv.alias}' credential_ref "
+                                        f"'{srv.credential_ref}' is missing from credential store."
+                                    ),
+                                }
+                            )
+                finally:
+                    cstore.close()
+            except Exception as exc:
+                checks.append(
+                    {
+                        "severity": "info",
+                        "code": "DOC-CRED-CHECK-SKIPPED",
+                        "message": f"Could not inspect credential store: {exc}",
+                    }
+                )
+        else:
+            for srv in cred_refs:
+                checks.append(
+                    {
+                        "severity": "warning",
+                        "code": "DOC-MISSING-CRED-REF",
+                        "message": (
+                            f"HTTP upstream '{srv.alias}' credential_ref "
+                            f"'{srv.credential_ref}' cannot be verified (DB does not exist yet)."
+                        ),
+                    }
+                )
 
     if cfg.policy_file:
         try:
@@ -886,6 +989,15 @@ def _cmd_keys_revoke_apikey(identity_id: str, config_path: Path) -> int:
     config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     print(f"Revoked API key for identity '{identity_id}' in {config_path}")
     return 0
+
+
+def _resolve_storage_target(db: Path | None, config: Path | None) -> str:
+    if db is not None:
+        return str(db)
+    if config is not None:
+        cfg = load_config(config)
+        return _resolve_storage_path(cfg.storage.url, config.parent)
+    return "./mcpgw.db"
 
 
 def _resolve_db_path(db: Path | None, config: Path | None) -> Path:
@@ -1309,7 +1421,7 @@ def _cmd_creds(args: argparse.Namespace) -> int:
         except ConfigError:
             pass
     try:
-        db_target: str | Path = _resolve_db_path(args.db, args.config)
+        db_target: str | Path = _resolve_storage_target(args.db, args.config)
     except ConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -1320,16 +1432,75 @@ def _cmd_creds(args: argparse.Namespace) -> int:
     )
     try:
         if args.creds_command == "set":
-            val = os.environ.get(args.value_env) if args.value_env else args.value
-            if not val:
-                print("Error: --value or non-empty --value-env is required", file=sys.stderr)
+            headers: dict[str, str] = {}
+            if args.headers_json_stdin:
+                raw_json = sys.stdin.read().strip()
+                try:
+                    parsed = json.loads(raw_json)
+                except json.JSONDecodeError as exc:
+                    print(f"Error: invalid JSON on stdin: {exc}", file=sys.stderr)
+                    return 1
+                if not isinstance(parsed, dict) or not parsed:
+                    print(
+                        "Error: --headers-json-stdin expects a non-empty JSON object",
+                        file=sys.stderr,
+                    )
+                    return 1
+                for k, v in parsed.items():
+                    headers[str(k).strip()] = str(v)
+            for item in args.set_header:
+                if ":" not in item:
+                    print(
+                        f"Error: --set-header expects 'Name: Value', got {item!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                h_name, h_val = item.split(":", 1)
+                headers[h_name.strip()] = h_val.strip()
+            for item in args.set_header_env:
+                if "=" not in item:
+                    print(
+                        f"Error: --set-header-env expects 'Name=ENV_VAR', got {item!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                h_name, env_name = item.split("=", 1)
+                env_val = os.environ.get(env_name.strip(), "")
+                if not env_val:
+                    print(
+                        f"Error: env var '{env_name.strip()}' is unset or empty",
+                        file=sys.stderr,
+                    )
+                    return 1
+                headers[h_name.strip()] = env_val
+            if args.value_stdin:
+                stdin_val = sys.stdin.read().rstrip("\r\n")
+                if not stdin_val:
+                    print("Error: --value-stdin received empty input", file=sys.stderr)
+                    return 1
+                headers[args.header] = stdin_val
+            elif args.value_env or args.value is not None:
+                val = os.environ.get(args.value_env) if args.value_env else args.value
+                if not val:
+                    print("Error: --value or non-empty --value-env is required", file=sys.stderr)
+                    return 1
+                headers[args.header] = val
+            if not headers:
+                print(
+                    "Error: supply --value, --value-env, --value-stdin, --set-header, "
+                    "--set-header-env, or --headers-json-stdin",
+                    file=sys.stderr,
+                )
                 return 1
-            meta = store.put_static_header(
-                args.cred_id,
-                header_name=args.header,
-                header_value=val,
+            try:
+                meta = store.put_static_headers(args.cred_id, headers)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            print(
+                f"Stored encrypted credential '{meta.id}' "
+                f"({len(headers)} header(s), key_id={meta.key_id})"
             )
-            print(f"Stored encrypted credential '{meta.id}' (key_id={meta.key_id})")
             return 0
         if args.creds_command == "list":
             for item in store.list_metadata():

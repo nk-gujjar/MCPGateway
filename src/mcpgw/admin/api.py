@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import json
+import os
 import secrets
 import time
 from typing import TYPE_CHECKING, Any
@@ -45,6 +47,32 @@ def _is_admin_authorized(gateway: GatewayServer, ident: IdentityRecord | None) -
     return bool(ident.groups & allowed_groups)
 
 
+def _upstream_auth_summary(gateway: GatewayServer, cfg: Any) -> tuple[str, str]:
+    if cfg.transport != "http":
+        return ("none", "not_applicable")
+    modes: list[str] = []
+    issues: list[str] = []
+    if cfg.credential_ref:
+        modes.append("credential_ref")
+        try:
+            exists = gateway.credentials.has_credential(cfg.credential_ref)
+        except Exception:
+            issues.append(f"check_error:{cfg.credential_ref}")
+        else:
+            if not exists:
+                issues.append(f"missing_cred_ref:{cfg.credential_ref}")
+    if cfg.headers_env:
+        modes.append("headers_env")
+        for env_name in cfg.headers_env.values():
+            if not os.environ.get(env_name, "").strip():
+                issues.append(f"missing_env:{env_name}")
+    if cfg.headers and not modes:
+        modes.append("static_headers")
+    if not modes:
+        return ("none", "not_configured")
+    return ("+".join(modes), ",".join(issues) if issues else "ok")
+
+
 def _health_snapshot(gateway: GatewayServer) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for cfg in gateway.config.servers:
@@ -52,6 +80,7 @@ def _health_snapshot(gateway: GatewayServer) -> list[dict[str, Any]]:
         in_catalog = any(
             al == cfg.alias for al, _ in gateway.registry.catalog.reverse_map.values()
         ) or (cfg.alias in gateway.registry.upstreams)
+        auth_mode, auth_status = _upstream_auth_summary(gateway, cfg)
         items.append(
             {
                 "alias": cfg.alias,
@@ -60,9 +89,23 @@ def _health_snapshot(gateway: GatewayServer) -> list[dict[str, Any]]:
                 "circuit_state": breaker.state,
                 "recent_failures": len(breaker._failures),
                 "registered": in_catalog,
+                "auth_mode": auth_mode,
+                "auth_status": auth_status,
             }
         )
     return items
+
+
+def _parse_json_str_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if isinstance(parsed, list):
+        return [str(item) for item in parsed]
+    return []
 
 
 def _decisions_snapshot(gateway: GatewayServer, limit: int = 50) -> list[dict[str, Any]]:
@@ -75,6 +118,7 @@ def _decisions_snapshot(gateway: GatewayServer, limit: int = 50) -> list[dict[st
                 "seq": row.seq,
                 "ts": row.ts,
                 "kind": row.kind,
+                "request_id": row.request_id,
                 "identity": row.identity,
                 "target": target,
                 "run_id": row.run_id,
@@ -84,6 +128,11 @@ def _decisions_snapshot(gateway: GatewayServer, limit: int = 50) -> list[dict[st
                 "rule_id": row.rule_id,
                 "would_deny": bool(row.would_deny),
                 "latency_ms": row.latency_ms,
+                "args_hash": row.args_hash,
+                "labels": _parse_json_str_list(row.labels),
+                "findings": _parse_json_str_list(row.findings),
+                "policy_version": row.policy_version,
+                "mode": row.mode,
             }
         )
     return out
@@ -248,10 +297,14 @@ def build_admin_routes(gateway: GatewayServer) -> list[Route]:
         pins = _pins_snapshot(gateway)
         approvals = _approvals_snapshot(gateway)
         decisions = _decisions_snapshot(gateway, limit=50)
+        tool_names = sorted(t.name for t in gateway.registry.catalog.tools)
         return JSONResponse(
             {
                 "version": "1.0.0",
                 "mode": gateway.config.mode,
+                "policy_version": gateway.policy.policy_version,
+                "tool_count": len(tool_names),
+                "tools": tool_names,
                 "health": health,
                 "pins": pins,
                 "approvals": approvals,
@@ -376,7 +429,7 @@ def build_admin_routes(gateway: GatewayServer) -> list[Route]:
         if not gateway._control_cfg.admin_enabled:
             return HTMLResponse("Admin UI disabled", status_code=404)
         nonce = secrets.token_urlsafe(16)
-        html = render_admin_dashboard_html(nonce=nonce)
+        html = render_admin_dashboard_html(nonce=nonce, requires_auth=gateway.requires_http_auth)
         csp = (
             f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
             "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"

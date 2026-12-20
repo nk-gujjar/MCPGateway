@@ -2,9 +2,9 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: mcpgw
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mcpgw-dev-password}
-      POSTGRES_DB: mcpgw
+      POSTGRES_USER: ${POSTGRES_USER:-mcpgw}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-mcpgw}
     volumes:
       - mcpgw_pg:/var/lib/postgresql/data
     healthcheck:
@@ -46,8 +46,11 @@ services:
       sample-upstream:
         condition: service_healthy
     environment:
-      MCPGW_KEK: ${MCPGW_KEK:-replace-with-32-byte-prod-kek}
-      MCPGW_RUN_TOKEN_SECRET: ${MCPGW_RUN_TOKEN_SECRET:-replace-with-prod-run-token-secret}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      MCPGW_KEK: ${MCPGW_KEK:?Set MCPGW_KEK in .env}
+      MCPGW_RUN_TOKEN_SECRET: ${MCPGW_RUN_TOKEN_SECRET:?Set MCPGW_RUN_TOKEN_SECRET in .env}
+      MCPGW_ADMIN_KEY_HASH: ${MCPGW_ADMIN_KEY_HASH:?Set MCPGW_ADMIN_KEY_HASH in .env}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
