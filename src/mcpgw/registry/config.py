@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -12,6 +13,31 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from mcpgw.identity.auth import normalize_key_hash
 
 ALIAS_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+_ENV_PLACEHOLDER_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_env_vars(value: Any, *, source: Path) -> Any:
+    """Recursively expand ``${VAR}`` and ``${VAR:-default}`` placeholders in YAML values."""
+    if isinstance(value, str):
+
+        def _replace(match: re.Match[str]) -> str:
+            var_name = match.group(1)
+            default_val = match.group(2)
+            env_val = os.environ.get(var_name)
+            if env_val is not None and env_val != "":
+                return env_val
+            if default_val is not None:
+                return default_val
+            raise ConfigError(
+                f"Missing required environment variable '{var_name}' referenced in {source}"
+            )
+
+        return _ENV_PLACEHOLDER_PATTERN.sub(_replace, value)
+    if isinstance(value, list):
+        return [_expand_env_vars(item, source=source) for item in value]
+    if isinstance(value, dict):
+        return {k: _expand_env_vars(v, source=source) for k, v in value.items()}
+    return value
 
 
 class ConfigError(ValueError):
@@ -286,6 +312,10 @@ class ServerConfig(BaseModel):
     trust_tier: Literal["high", "medium", "low"] = "medium"
     tags: list[str] = Field(default_factory=list)
     credential_ref: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    headers_env: dict[str, str] = Field(default_factory=dict)
+    allow_redirects: bool = True
+    max_redirects: int = Field(default=3, ge=0, le=10)
     ssrf_protection: bool = True
     allow_private_networks: bool = False
     allow_loopback: bool | None = None
@@ -294,6 +324,20 @@ class ServerConfig(BaseModel):
     tls_pin_sha256: str | None = None
     allow_sampling: bool = False
     allow_elicitation: bool = False
+
+    @field_validator("headers", "headers_env")
+    @classmethod
+    def _validate_headers_map(cls, value: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for k, v in value.items():
+            name = k.strip()
+            val = v.strip()
+            if not name or any(ch in name for ch in "\r\n:"):
+                raise ValueError(f"Invalid HTTP header name: {k!r}")
+            if not val or any(ch in val for ch in "\r\n"):
+                raise ValueError(f"Invalid value for HTTP header '{name}'")
+            cleaned[name] = val
+        return cleaned
 
     @field_validator("alias")
     @classmethod
@@ -398,7 +442,8 @@ def load_config(path: Path) -> GatewayConfig:
     if not isinstance(data, dict):
         raise ConfigError(f"Configuration in {path} must be a YAML mapping at the top level.")
 
+    expanded = _expand_env_vars(data, source=path)
     try:
-        return GatewayConfig.model_validate(data)
+        return GatewayConfig.model_validate(expanded)
     except Exception as exc:
         raise ConfigError(f"Invalid configuration in {path}: {exc}") from exc

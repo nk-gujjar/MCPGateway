@@ -28,6 +28,7 @@ from mcpgw.creds.store import CredentialStore
 from mcpgw.edge.errors import UpstreamError, UpstreamTimeout, UpstreamUnavailable
 from mcpgw.edge.network import (
     PinnedAsyncHTTPTransport,
+    SameOriginRedirectTransport,
     build_upstream_ssl_context,
     validate_upstream_url,
 )
@@ -483,13 +484,48 @@ class HttpUpstream(_BaseUpstream):
 
     async def _prepare_outbound_request(self, request: httpx2.Request) -> None:
         self._validate_target_url(str(request.url))
-        # Never forward any ambient/client auth headers; inject only brokered headers.
+        # Never forward any ambient/client auth headers; inject only configured/brokered headers.
         for hdr in ("authorization", "proxy-authorization", "cookie", "x-mcpgw-run-token"):
             request.headers.pop(hdr, None)
-        if self._credentials is not None and self.config.credential_ref:
-            broker_headers = self._credentials.resolve_headers(self.config.credential_ref)
+        for k, v in self.config.headers.items():
+            request.headers[k] = v
+        for hdr_name, env_name in self.config.headers_env.items():
+            env_val = os.environ.get(env_name, "").strip()
+            if not env_val:
+                raise UpstreamError(
+                    "error.upstream_auth",
+                    f"Upstream '{self.alias}' header '{hdr_name}' env var '{env_name}' "
+                    "is unset or empty",
+                )
+            request.headers[hdr_name] = env_val
+        if self.config.credential_ref:
+            if self._credentials is None:
+                raise UpstreamError(
+                    "error.upstream_auth",
+                    f"Upstream '{self.alias}' requires credential_ref "
+                    f"'{self.config.credential_ref}', but no credential store is configured",
+                )
+            try:
+                broker_headers = self._credentials.resolve_headers(
+                    self.config.credential_ref,
+                    strict=True,
+                )
+            except KeyError as exc:
+                raise UpstreamError(
+                    "error.upstream_auth",
+                    f"Upstream '{self.alias}' credential_ref '{self.config.credential_ref}' "
+                    "not found in credential store",
+                ) from exc
             for k, v in broker_headers.items():
                 request.headers[k] = v
+
+    async def _on_outbound_response(self, response: httpx2.Response) -> None:
+        if response.status_code in (401, 403):
+            self._logger.warning(
+                "Upstream '%s' returned HTTP %d — check credential_ref / headers_env",
+                self.alias,
+                response.status_code,
+            )
 
     async def _run_session_once(self, on_connected: Callable[[], None]) -> None:
         self._validate_target_url(self._url)
@@ -498,13 +534,24 @@ class HttpUpstream(_BaseUpstream):
             verify_tls=self.config.verify_tls,
             ca_bundle_path=self.config.ca_bundle_path,
         )
-        transport: httpx2.AsyncBaseTransport | None = None
+        base_transport: httpx2.AsyncBaseTransport
         if self.config.tls_pin_sha256:
-            transport = PinnedAsyncHTTPTransport(
+            base_transport = PinnedAsyncHTTPTransport(
                 tls_pin_sha256=self.config.tls_pin_sha256,
                 verify=verify,
                 trust_env=trust_env,
             )
+        else:
+            base_transport = httpx2.AsyncHTTPTransport(verify=verify, trust_env=trust_env)
+        transport: httpx2.AsyncBaseTransport = (
+            SameOriginRedirectTransport(
+                base_transport,
+                validate_url=self._validate_target_url,
+                max_redirects=self.config.max_redirects,
+            )
+            if self.config.allow_redirects and self.config.max_redirects > 0
+            else base_transport
+        )
 
         async def _message_handler(message: Any) -> None:
             self._on_message(message)
@@ -514,11 +561,13 @@ class HttpUpstream(_BaseUpstream):
                 "trust_env": trust_env,
                 "verify": verify,
                 "follow_redirects": False,
-                "event_hooks": {"request": [self._prepare_outbound_request]},
+                "transport": transport,
+                "event_hooks": {
+                    "request": [self._prepare_outbound_request],
+                    "response": [self._on_outbound_response],
+                },
                 "timeout": httpx2.Timeout(self.timeout_s, read=max(300.0, self.timeout_s)),
             }
-            if transport is not None:
-                client_kwargs["transport"] = transport
             http_client = await stack.enter_async_context(httpx2.AsyncClient(**client_kwargs))
             streams = await stack.enter_async_context(
                 streamable_http_client(self._url, http_client=http_client)

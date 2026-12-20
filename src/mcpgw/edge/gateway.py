@@ -201,7 +201,7 @@ class _BearerAuthMiddleware:
 
         identity = await self.gateway.authenticator.authenticate_bearer_async(auth_header)
         if identity is None:
-            await self.gateway.record_auth_failure()
+            await self.gateway.record_auth_failure(path=req_path)
             body = json.dumps(
                 {
                     "jsonrpc": "2.0",
@@ -613,8 +613,13 @@ class GatewayServer:
         """Return True when HTTP requests require Bearer API key authentication."""
         return self.authenticator.has_api_keys or self.config.mode != "off"
 
-    async def record_auth_failure(self) -> None:
+    async def record_auth_failure(self, *, path: str | None = None) -> None:
         """Append an anonymous deny.auth evidence record without logging any secrets."""
+        clean_path: str | None = None
+        if isinstance(path, str):
+            sanitized = "".join(ch for ch in path.strip() if 32 <= ord(ch) < 127)
+            if sanitized:
+                clean_path = sanitized[:200]
         self._telemetry.record_error(origin="auth", code="deny.auth")
         self._telemetry.record_decision(
             decision="deny",
@@ -624,6 +629,7 @@ class GatewayServer:
         entry = EvidenceInput(
             kind="call",
             identity="anonymous",
+            tool=clean_path,
             decision="deny",
             reason="deny.auth",
             policy_version=None if self.config.mode == "off" else self.policy.policy_version,

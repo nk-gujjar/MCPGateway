@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy import (
     Column,
@@ -141,7 +141,7 @@ class CredentialStore:
         self,
         cred_id: str,
         cred_type: CredentialType,
-        payload: Mapping[str, str],
+        payload: Mapping[str, Any],
         *,
         key_id: str | None = None,
     ) -> CredentialMetadata:
@@ -178,14 +178,54 @@ class CredentialStore:
         key_id: str | None = None,
     ) -> CredentialMetadata:
         """Store an encrypted ``static_header`` upstream credential."""
-        return self.put_secret(
+        return self.put_static_headers(
             cred_id,
-            "static_header",
-            {"header": header_name, "value": header_value},
+            {header_name: header_value},
             key_id=key_id,
         )
 
-    def resolve_headers(self, cred_ref: str | None) -> dict[str, str]:
+    def put_static_headers(
+        self,
+        cred_id: str,
+        headers: Mapping[str, str],
+        *,
+        key_id: str | None = None,
+    ) -> CredentialMetadata:
+        """Store one or more encrypted outbound HTTP headers under ``cred_id``."""
+        if not headers:
+            raise ValueError("At least one HTTP header is required")
+        cleaned: dict[str, str] = {}
+        for k, v in headers.items():
+            name = str(k).strip()
+            val = str(v)
+            if not name or any(ch in name for ch in "\r\n:"):
+                raise ValueError(f"Invalid HTTP header name: {k!r}")
+            if not val or any(ch in val for ch in "\r\n"):
+                raise ValueError(f"Invalid value for HTTP header '{name}'")
+            cleaned[name] = val
+        if len(cleaned) == 1:
+            hdr_name, hdr_val = next(iter(cleaned.items()))
+            payload: dict[str, object] = {"header": hdr_name, "value": hdr_val}
+        else:
+            payload = {"headers": cleaned}
+        return self.put_secret(
+            cred_id,
+            "static_header",
+            payload,
+            key_id=key_id,
+        )
+
+    def has_credential(self, cred_ref: str | None) -> bool:
+        """Return True when ``cred_ref`` exists in the store (without decrypting secrets)."""
+        if not cred_ref:
+            return False
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(_CREDENTIALS_TABLE.c.id).where(_CREDENTIALS_TABLE.c.id == cred_ref)
+            ).fetchone()
+        return row is not None
+
+    def resolve_headers(self, cred_ref: str | None, *, strict: bool = False) -> dict[str, str]:
         """Decrypt and return outbound HTTP headers for ``cred_ref`` without restart."""
         if not cred_ref:
             return {}
@@ -194,6 +234,8 @@ class CredentialStore:
                 select(_CREDENTIALS_TABLE).where(_CREDENTIALS_TABLE.c.id == cred_ref)
             ).fetchone()
         if row is None:
+            if strict:
+                raise KeyError(f"Credential '{cred_ref}' not found in credential store")
             return {}
 
         c_type = str(row.type)
@@ -214,13 +256,21 @@ class CredentialStore:
         data = json.loads(plaintext.decode("utf-8"))
         headers: dict[str, str] = {}
         if c_type == "static_header":
-            hdr = str(data.get("header") or "Authorization")
-            val = str(data.get("value") or "")
-            if val:
-                headers[hdr] = val
+            if isinstance(data.get("headers"), Mapping):
+                for k, v in data["headers"].items():
+                    if str(v):
+                        headers[str(k)] = str(v)
+            else:
+                hdr = str(data.get("header") or "Authorization")
+                val = str(data.get("value") or "")
+                if val:
+                    headers[hdr] = val
         elif isinstance(data.get("headers"), Mapping):
             for k, v in data["headers"].items():
                 headers[str(k)] = str(v)
+
+        if strict and not headers:
+            raise KeyError(f"Credential '{cred_ref}' contains no usable headers")
 
         with self._lock:
             self._cache[cred_ref] = (rotated_at, headers)

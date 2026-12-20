@@ -663,6 +663,7 @@ async def test_admin_api_auth_csp_and_jsonrpc_fuzz(tmp_path: Path) -> None:
             assert "nonce-" in csp
             assert ui.headers["x-frame-options"] == "DENY"
             assert "innerHTML" not in ui.text
+            assert 'data-requires-auth="true"' in ui.text
 
             # /admin/api/* rejects unauthenticated & non-admin callers
             assert (await client.get("/admin/api/overview")).status_code == 401
@@ -678,7 +679,24 @@ async def test_admin_api_auth_csp_and_jsonrpc_fuzz(tmp_path: Path) -> None:
                 headers={"Authorization": f"Bearer {admin_raw}"},
             )
             assert ov.status_code == 200
-            assert ov.json()["mode"] == "enforce"
+            ov_json = ov.json()
+            assert ov_json["mode"] == "enforce"
+            assert isinstance(ov_json["policy_version"], str) and ov_json["policy_version"]
+            assert ov_json["tool_count"] == 0
+            assert ov_json["tools"] == []
+            assert any(
+                d["reason"] == "deny.auth" and d["target"] == "/admin/api/overview"
+                for d in ov_json["decisions"]
+            )
+            for key in (
+                "request_id",
+                "args_hash",
+                "labels",
+                "findings",
+                "policy_version",
+                "mode",
+            ):
+                assert key in ov_json["decisions"][0]
             for sub in ("decisions", "pins", "approvals", "health"):
                 sub_resp = await client.get(
                     f"/admin/api/{sub}",

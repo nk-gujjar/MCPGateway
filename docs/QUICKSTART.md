@@ -77,11 +77,37 @@ See [`docs/POLICY_COOKBOOK.md`](POLICY_COOKBOOK.md) for 10 ready-to-use rule pat
 export MCPGW_KEK="replace-with-strong-32byte-or-passphrase-secret"
 export MCPGW_RUN_TOKEN_SECRET="replace-with-strong-run-token-hmac-secret"
 
-uv run mcpgw creds set github-pat \
+# Single header from stdin (avoids shell history exposure)
+printf 'Bearer ghp_your_upstream_token' | uv run mcpgw creds set github-pat \
   --config ./config/gateway.yaml \
   --header Authorization \
-  --value "Bearer ghp_your_upstream_token"
+  --value-stdin
+
+# Multi-header credential (repeatable --set-header / --set-header-env, or --headers-json-stdin)
+uv run mcpgw creds set github-pat \
+  --config ./config/gateway.yaml \
+  --set-header-env Authorization=GITHUB_AUTH_HEADER \
+  --set-header "X-MCP-Readonly: true"
 ```
+
+### Remote Authenticated HTTP MCP Servers (e.g., GitHub)
+
+`mcpgw` supports `${VAR}` / `${VAR:-default}` expansion in `gateway*.yaml`, non-secret `headers`, env-sourced `headers_env`, encrypted `credential_ref` (failing loudly with `error.upstream_auth` if missing), and safe same-origin `307`/`308` redirects (`allow_redirects: true`, SSRF-checked on every hop). On DNS64/NAT64 networks (`64:ff9b::/96`), embedded public IPv4 targets are allowed while embedded loopback, private, and link-local addresses stay blocked.
+
+```yaml
+servers:
+  - alias: github
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    trust_tier: medium
+    allow_private_networks: false
+    credential_ref: github-pat          # or use headers_env: { Authorization: GITHUB_AUTH_HEADER }
+    headers:
+      X-MCP-Toolsets: "repos,issues,pull_requests"
+      X-MCP-Readonly: "true"
+```
+
+In `enforce` mode, add a matching allow rule in `policy.yaml` (otherwise `defaults.decision: deny` hides the server's tools from clients). Run `uv run mcpgw doctor --config <path>` to catch plaintext auth headers in `headers:`, unset `headers_env` vars, and missing `credential_ref` entries.
 
 ### Start HTTP Mode (with optional `listen.stateless_http: true` for 2026-07-28)
 
@@ -89,24 +115,43 @@ uv run mcpgw creds set github-pat \
 uv run mcpgw serve --transport http --config ./config/gateway.yaml --host 127.0.0.1 --port 8787
 ```
 
-- **Liveness:** `GET /healthz`
-- **Admin Control Plane UI:** `GET /admin/` (CSP nonce-hardened; supports viewing decisions/pins/health, approving/denying pending approvals, and hot-reloading policy with Bearer admin auth)
+- **Liveness:** `GET /healthz` (public)
+- **Admin Control Plane UI:** `GET /admin/` (CSP nonce-hardened; prompts for your Bearer token before querying `/admin/api/overview` when auth is enabled, shows `policy_version`, `tool_count`, per-upstream `auth_mode`/`auth_status` and `registered` state, pin hashes, approval metadata, enriched decision details including `deny.auth` request paths, approval actions, and policy hot reload)
+- **Admin REST API (Bearer admin auth):** `GET /admin/api/{overview,health,pins,approvals,decisions}`, `POST /admin/api/approvals/{id}/{approve|deny}`, `POST /admin/api/policy/reload`
 - **Run-Token Lifecycle:** `POST /control/run-tokens` mints a `strong` HMAC token (`jti`); `POST /control/run-tokens/revoke` revokes a compromised `jti` immediately.
 - **API Key Rotation & Revocation:**
   ```bash
   uv run mcpgw keys rotate-apikey --identity ci-agent --config ./config/gateway.yaml
   uv run mcpgw keys revoke-apikey --identity ci-agent --config ./config/gateway.yaml
   ```
+- **Langfuse tracing:** Setting `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL` alone does not activate export — also set `observability.langfuse_enabled: true` in your gateway YAML. Currently `tools/call` spans (scrubbed, grouped by `run_id`) are exported to Langfuse; `deny.auth`, upstream startup/auth errors, pin quarantines, and admin actions stay in the evidence log and stderr logs.
 
 ---
 
 ## 5. Multi-Replica HA Deployment (Docker Compose / Helm)
 
+Copy [`.env.example`](../.env.example) to `.env` and fill in strong, unique values for all required secrets (`POSTGRES_PASSWORD`, `DATABASE_URL`, `REDIS_URL`, `MCPGW_KEK`, `MCPGW_RUN_TOKEN_SECRET`, `MCPGW_ADMIN_KEY_HASH`):
+
 ```bash
-MCPGW_KEK="..." MCPGW_RUN_TOKEN_SECRET="..." docker compose up -d --build
+cp .env.example .env
+# Edit .env with unique secrets (use `openssl rand -hex 32` and `mcpgw keys new-apikey`)
+docker compose up -d --build
 ```
 
-For Kubernetes HA deployment, see the Helm chart in [`deploy/helm/mcpgw/`](../deploy/helm/mcpgw/Chart.yaml).
+Store encrypted upstream credentials against Postgres from inside the running container (then restart so `mcpgw` connects):
+
+```bash
+printf 'Bearer <YOUR_GITHUB_PAT>' | docker compose exec -T mcpgw \
+  mcpgw creds set github-pat --config /etc/mcpgw/gateway.yaml --header Authorization --value-stdin
+docker compose restart mcpgw
+```
+
+> [!NOTE]
+> **`.env` & Postgres tips:**
+> - **URL-encode special characters in `DATABASE_URL` only** (e.g., `@` → `%40`). Keep `POSTGRES_PASSWORD`, `MCPGW_KEK`, `MCPGW_RUN_TOKEN_SECRET`, and `MCPGW_SIGNING_PASSPHRASE` raw (escape `$` as `$$` for Docker Compose if used).
+> - **Changing `POSTGRES_PASSWORD` on an existing volume:** `postgres:16-alpine` ignores `POSTGRES_PASSWORD` once `mcpgw_pg` is initialized. Run `ALTER USER` inside Postgres or reset locally with `docker compose down -v` and re-seed `creds set`.
+
+`docker-compose.yml` mounts [`config/gateway.docker.yaml`](../config/gateway.docker.yaml) (which expands all secrets from `.env` via `${VAR}` placeholders), connecting `mcpgw` to Postgres, Redis, `sample-upstream` (`allow_private_networks: true`), and optional remote HTTPS upstreams like `github` (`allow_private_networks: false`). For Kubernetes HA deployment, see the Helm chart in [`deploy/helm/mcpgw/`](../deploy/helm/mcpgw/Chart.yaml).
 
 ---
 

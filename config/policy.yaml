@@ -45,6 +45,12 @@ rules:
   - id: allow-sink
     match: { group: engineers, tag: egress }
     decision: allow
+  - id: allow-collide-admins
+    match: { group: admins, server: collide }
+    decision: allow
+  - id: allow-github-admins
+    match: { group: admins, server: github }
+    decision: allow
 limits:
   - id: agents-rate
     match: { group: agents }

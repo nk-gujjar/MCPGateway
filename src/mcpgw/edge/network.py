@@ -17,6 +17,20 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from mcpgw.edge.errors import UpstreamError
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+_REDIRECT_STATUS_CODES = frozenset({307, 308})
+SENSITIVE_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-github-token",
+        "private-token",
+    }
+)
 
 ResolverFn = Callable[[str, int], list[str]]
 
@@ -66,6 +80,23 @@ def _is_blocked_ip(
     allow_private_networks: bool,
     allow_loopback_ip: bool,
 ) -> str | None:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        # Unwrap RFC 6052 well-known NAT64 (64:ff9b::/96) and IPv4-mapped addresses so
+        # DNS64 networks can reach public IPv4 hosts while still blocking private/loopback/
+        # link-local embedded IPv4 targets (e.g., 64:ff9b::a9fe:a9fe -> 169.254.169.254).
+        if ip_obj.ipv4_mapped is not None:
+            return _is_blocked_ip(
+                ip_obj.ipv4_mapped,
+                allow_private_networks=allow_private_networks,
+                allow_loopback_ip=allow_loopback_ip,
+            )
+        if ip_obj in _NAT64_WELL_KNOWN_PREFIX:
+            embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            return _is_blocked_ip(
+                embedded_v4,
+                allow_private_networks=allow_private_networks,
+                allow_loopback_ip=allow_loopback_ip,
+            )
     if ip_obj.is_multicast:
         return "multicast"
     if ip_obj.is_unspecified:
@@ -208,3 +239,74 @@ class PinnedAsyncHTTPTransport(httpx2.AsyncHTTPTransport):
                 await response.aclose()
                 raise
         return response
+
+
+def _url_origin(url: httpx2.URL) -> tuple[str, str, int]:
+    scheme = url.scheme.lower()
+    host = (url.host or "").lower()
+    port = url.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+class SameOriginRedirectTransport(httpx2.AsyncBaseTransport):
+    """Follow method-preserving 307/308 redirects only within the same origin + SSRF check."""
+
+    def __init__(
+        self,
+        inner: httpx2.AsyncBaseTransport,
+        *,
+        validate_url: Callable[[str], Any],
+        max_redirects: int = 3,
+    ) -> None:
+        self._inner = inner
+        self._validate_url = validate_url
+        self._max_redirects = max(0, max_redirects)
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        body: bytes | None = None
+        if self._max_redirects > 0 and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+            body = await request.aread()
+        current_req = request
+        hops = 0
+        while True:
+            response = await self._inner.handle_async_request(current_req)
+            if response.status_code not in _REDIRECT_STATUS_CODES or hops >= self._max_redirects:
+                return response
+            location = response.headers.get("location")
+            if not location:
+                return response
+            next_url = current_req.url.join(location)
+            if _url_origin(next_url) != _url_origin(current_req.url):
+                await response.aclose()
+                raise SSRFBlockedError(
+                    f"Blocked cross-origin redirect from '{current_req.url.host}' "
+                    f"to '{next_url.host}'"
+                )
+            try:
+                self._validate_url(str(next_url))
+            except Exception:
+                await response.aclose()
+                raise
+            await response.aclose()
+            hops += 1
+            fwd_headers = httpx2.Headers(current_req.headers)
+            fwd_headers.pop("host", None)
+            if body is not None:
+                current_req = httpx2.Request(
+                    method=current_req.method,
+                    url=next_url,
+                    headers=fwd_headers,
+                    content=body,
+                    extensions=dict(current_req.extensions),
+                )
+            else:
+                current_req = httpx2.Request(
+                    method=current_req.method,
+                    url=next_url,
+                    headers=fwd_headers,
+                    extensions=dict(current_req.extensions),
+                )
+
+    async def aclose(self) -> None:
+        """Close the wrapped inner transport."""
+        await self._inner.aclose()

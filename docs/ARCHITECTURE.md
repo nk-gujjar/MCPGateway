@@ -73,7 +73,7 @@ class RunContext:
 - Claude Desktop cannot send a run id over stdio, so configure tight `idle_window_s` or use HTTP + `mcp-remote` with strong run tokens for concurrent tasks.
 
 ### 4.3 Registry and aggregation (`registry/`)
-- Server entry: `alias, transport, command|url, env, timeout_s, trust_tier (high|medium|low), tags, credential_ref`.
+- Server entry: `alias, transport, command|url, env, timeout_s, trust_tier (high|medium|low), tags, credential_ref, headers, headers_env, allow_redirects, max_redirects, ssrf_protection, allow_private_networks, allow_loopback, verify_tls, ca_bundle_path, tls_pin_sha256`.
 - **Namespacing:** exposed name = `alias__tool`. Sanitize with `[^A-Za-z0-9_-] -> _`. If longer than 64 characters, use first 55 characters + `_` + first 8 hex of SHA-1 of the full name. Detect duplicate exposed names at load and fail. Keep a reverse map `exposed -> (alias, original_tool)`. **(verify)** Claude's API restricts tool names to letters, digits, underscore and hyphen, up to 64 characters.
 - `tools/list`: merge healthy upstreams, drop quarantined tools, filter by policy, namespace.
 - `tools/call`: resolve exposed name, run the pipeline, route.
@@ -120,10 +120,12 @@ See section 9.
 - Status machine: `pinned -> quarantined` (hash changed) `-> pinned` (approve) or `rejected` (reject). First-seen behavior is configurable: `tofu` (pin, still inspect) or `hold` (quarantine until approved).
 - Quarantined tools are hidden from `tools/list` and denied with `deny.pin_mismatch`.
 
-### 4.8 Credential broker (`creds/`) (Phase 8)
-- Types: `none`, `static_header`, `oauth_per_user` (stretch), `token_exchange` (stretch).
-- Envelope encryption: a data key per secret, encrypted with a key-encryption key (AES-GCM) from environment or a KMS interface. Secrets are redacted in logs and traces. Rotation without restart.
-- The client `Authorization` header is never forwarded.
+### 4.8 Credential broker & remote HTTP auth (`creds/`, `edge/network.py`) (Phase 8+)
+- Types: `none`, `static_header` (single or multi-header map via `put_static_headers`), `oauth_per_user` (stretch), `token_exchange` (stretch).
+- Envelope encryption: a data key per secret, encrypted with a key-encryption key (AES-GCM) from environment or a KMS interface. Secrets are redacted in logs and traces. Rotation without restart. `has_credential()` checks existence without decrypting; `resolve_headers(strict=True)` fails loudly with `KeyError` / `error.upstream_auth` when missing.
+- Outbound header precedence on `HttpUpstream`: strip inbound `authorization`, `proxy-authorization`, `cookie`, and `x-mcpgw-run-token` → apply non-secret `headers` → apply `headers_env` (raising `error.upstream_auth` if unset/empty) → apply brokered `credential_ref`. Upstream `401`/`403` responses log a secret-free warning.
+- Redirect & SSRF controls: `SameOriginRedirectTransport` follows method/body-preserving `307`/`308` redirects only within the exact `(scheme, host, port)` origin (re-running SSRF/DNS validation per hop, up to `max_redirects`). `validate_upstream_url()` unwraps RFC 6052 well-known NAT64 (`64:ff9b::/96`) and IPv4-mapped IPv6 addresses so DNS64 networks can reach public IPv4 hosts while still blocking embedded loopback, private, and link-local addresses.
+- `mcpgw creds set` accepts `--value-stdin`, repeatable `--set-header "Name: Value"`, repeatable `--set-header-env "Name=ENV_VAR"`, and `--headers-json-stdin`, preserving `postgresql://` URLs via `_resolve_storage_target()`.
 
 ### 4.9 Approvals (`approvals/`)
 - `ask` creates an approval record and returns a structured tool error with the approval id; the client retries after approval. Scopes: `call`, `run`, `window`. Approvals expire; one-call approvals are consumed.
@@ -135,10 +137,10 @@ See section 9.
 - **SIEM export & retention:** `mcpgw evidence export --format jsonl|otlp` and `mcpgw evidence prune --retention-days N`.
 
 ### 4.11 Observability (`obs/`)
-OpenTelemetry traces (`mcpgw.tools.call`, `mcpgw.policy`, `mcpgw.inspect`, `mcpgw.upstream`) and metrics; Langfuse OTLP export correlated by `run_id`. Secrets and raw arguments never appear in telemetry.
+OpenTelemetry traces (`mcpgw.tools.call`, `mcpgw.policy`, `mcpgw.inspect`, `mcpgw.upstream`) and metrics; Langfuse OTLP export correlated by `run_id` when `observability.langfuse_enabled: true` is set in config. `tools/call` spans export scrubbed metadata (`server`, `tool`, `args_hash`, `mode`, `decision`, `reason`, `rule_id`, `labels`, `findings`, `gateway_ms`, `upstream_ms`). Inbound `deny.auth` failures, upstream startup/auth errors, pin quarantines, and admin actions are recorded in the evidence log / stderr rather than Langfuse spans. Secrets and raw arguments never appear in telemetry.
 
 ### 4.12 Admin (`admin/`, `cli/`)
-CLI (`serve`, `validate-config`, `doctor`, `policy check|lint|test|audit-report|simulate`, `pins list|diff|approve|reject`, `approvals list|approve|deny`, `evidence verify|tail|export|prune`, `keys init|new-apikey|rotate-apikey|revoke-apikey`, `creds set|list|rotate-kek`, `bench run|record|replay|load`, `import claude-desktop`) and CSP-hardened `/admin/` UI supporting live approval decisions and policy reload. All admin actions write to the evidence log.
+CLI (`serve`, `validate-config`, `doctor`, `policy check|lint|test|audit-report|simulate`, `pins list|diff|approve|reject`, `approvals list|approve|deny`, `evidence verify|tail|export|prune`, `keys init|new-apikey|rotate-apikey|revoke-apikey`, `creds set|list|rotate-kek`, `bench run|record|replay|load`, `import claude-desktop`) and CSP-hardened `/admin/` UI supporting live approval decisions and policy reload. When HTTP auth is enabled, `/admin/` defers `/admin/api/overview` until a Bearer token is entered (avoiding spurious `deny.auth` entries on page load). `/admin/api/overview` includes `policy_version`, `tool_count`, and `tools`; `/admin/api/decisions` includes `request_id`, `args_hash`, `labels`, `findings`, `policy_version`, and `mode`; `/admin/api/health` includes non-secret `auth_mode` and `auth_status`; and `record_auth_failure(path=...)` records the sanitized rejected HTTP path in `tool`. `mcpgw doctor` additionally flags plaintext auth headers in `headers:`, unset `headers_env` variables, and missing `credential_ref` entries. All admin actions write to the evidence log.
 
 ## 5. Request lifecycle
 
@@ -227,6 +229,8 @@ Evidence writes use WAL mode with `synchronous=FULL`.
 
 ### 7.1 `gateway.yaml`
 ```yaml
+# load_config() expands ${VAR} and ${VAR:-default} in YAML string values
+# (failing with ConfigError when a required ${VAR} is unset or empty).
 version: 1
 mode: enforce                  # off | audit | enforce
 listen: { host: 127.0.0.1, port: 8787 }
@@ -292,7 +296,7 @@ Match keys: `identity, group, role, server, tool, tag, trust_tier, any`. Globs u
 | `deny.rate_limit`, `deny.budget`, `deny.loop` | Limits |
 | `deny.trifecta`, `deny.direct_flow` | Provenance rules |
 | `ask.rule`, `ask.flow` | Approval required |
-| `error.upstream_timeout`, `error.upstream_unavailable`, `error.failclosed` | Operational |
+| `error.upstream_timeout`, `error.upstream_unavailable`, `error.upstream_auth`, `error.ssrf_blocked`, `error.tls_pin_mismatch`, `error.failclosed` | Operational, auth & network security |
 
 Denials and errors for `tools/call` return a tool result with `isError=true` and text `[mcpgw] <verdict>: <code> (rule <id>)`. Authentication failures are protocol-level errors that reveal no tool information.
 
