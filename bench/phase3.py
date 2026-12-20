@@ -96,7 +96,7 @@ def run_phase3_benchmark(
         "generated_at": datetime.now(tz=UTC).isoformat(),
         "corpus_file": "tests/data/definitions/corpus.json",
         "versions": {
-            "mcpgw": pkg_version("mcpgw"),
+            "mcpgw": pkg_version("mcp-verigate"),
             "mcp": pkg_version("mcp"),
         },
         "overall": evaluate_corpus(corpus),

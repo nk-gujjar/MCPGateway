@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: testpypi
-      url: https://test.pypi.org/p/mcpgw
+      url: https://test.pypi.org/p/mcp-verigate
     permissions:
       id-token: write
     steps:
@@ -89,7 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/mcpgw
+      url: https://pypi.org/p/mcp-verigate
     permissions:
       id-token: write
     steps:

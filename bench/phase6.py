@@ -150,7 +150,7 @@ def main() -> int:
     payload: dict[str, Any] = {
         "phase": 6,
         "generated_at": datetime.now(tz=UTC).isoformat(),
-        "mcpgw_version": pkg_version("mcpgw"),
+        "mcpgw_version": pkg_version("mcp-verigate"),
         "evidence_and_obs": metrics,
     }
     DEFAULT_OUTPUT.parent.mkdir(parents=True, exist_ok=True)

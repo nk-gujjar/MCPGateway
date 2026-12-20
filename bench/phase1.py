@@ -156,7 +156,7 @@ async def run_phase1_benchmark(
         "iterations_per_tool": iterations,
         "baseline_file": "bench/results/phase-0.json",
         "versions": {
-            "mcpgw": pkg_version("mcpgw"),
+            "mcpgw": pkg_version("mcp-verigate"),
             "mcp": pkg_version("mcp"),
         },
         "transports": {

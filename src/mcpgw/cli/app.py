@@ -68,7 +68,7 @@ def _configure_logging(*, level: str = "INFO") -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the mcpgw CLI argument parser."""
-    parser = argparse.ArgumentParser(prog="mcpgw", description="Verifiable MCP Gateway CLI")
+    parser = argparse.ArgumentParser(prog="mcp-verigate", description="Verifiable MCP Gateway CLI")
     parser.add_argument(
         "--log-level",
         default="INFO",
