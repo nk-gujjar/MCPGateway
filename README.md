@@ -1,13 +1,52 @@
-# mcpgw
+# mcp-verigate
 
 [![CI](https://github.com/nk-gujjar/MCPGateway/actions/workflows/ci.yml/badge.svg)](https://github.com/nk-gujjar/MCPGateway/actions/workflows/ci.yml)
+[![TestPyPI](https://img.shields.io/badge/TestPyPI-mcp--verigate-orange.svg)](https://test.pypi.org/project/mcp-verigate/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](pyproject.toml)
 [![MCP Spec 2026-07-28](https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025--11--25-green.svg)](docs/ARCHITECTURE.md)
 
 A **verifiable MCP gateway**: one MCP endpoint in front of every MCP server a client uses, with run-scoped provenance, tool definition pinning, deterministic policy enforcement, encrypted credential brokering, and Ed25519-signed, externally anchored evidence.
 
-> **Version `1.0.0`** — Supports dual-era MCP (`2025-11-25` handshake + native `2026-07-28` stateless HTTP & `subscriptions/listen`), local `stdio` and Team HA (`PostgreSQL` + `Redis` + Helm/Docker), SSRF/TLS pinning, and a reproducible MCPSecBench + concurrent load benchmark.
+> **Version `1.0.0`** — Distributed as **`mcp-verigate`** (Python import package `mcpgw`; CLI commands `mcp-verigate` and `mcpgw`). Supports dual-era MCP (`2025-11-25` handshake + native `2026-07-28` stateless HTTP & `subscriptions/listen`), local `stdio` and Team HA (`PostgreSQL` + `Redis` + Helm/Docker), SSRF/TLS pinning, and a reproducible MCPSecBench + concurrent load benchmark.
+
+---
+
+## Installation
+
+### From TestPyPI
+
+The package is currently published on [TestPyPI (`mcp-verigate`)](https://test.pypi.org/project/mcp-verigate/). Because runtime dependencies are hosted on PyPI, include PyPI as an extra index:
+
+```bash
+# Using uv
+uv pip install \
+  --default-index https://test.pypi.org/simple/ \
+  --extra-index-url https://pypi.org/simple/ \
+  --index-strategy unsafe-best-match \
+  mcp-verigate
+
+# Or using pip
+pip install \
+  --index-url https://test.pypi.org/simple/ \
+  --extra-index-url https://pypi.org/simple/ \
+  mcp-verigate
+```
+
+Both `mcp-verigate` and `mcpgw` CLI entrypoints are installed (invoking `mcpgw.cli:main`). Verify the installation:
+
+```bash
+mcp-verigate --help
+python -c "import mcpgw; print(mcpgw.__version__)"
+```
+
+### From Source
+
+```bash
+uv sync --locked
+```
+
+> Release maintainers: see [`docs/PYPI_RELEASE.md`](docs/PYPI_RELEASE.md) for TestPyPI and PyPI Trusted Publisher configuration and `.github/workflows/release.yml` usage.
 
 ---
 
@@ -45,7 +84,7 @@ See [`docs/DEMO.md`](docs/DEMO.md) and run `uv run python scripts/demo_trifecta.
 
 ## Gateway Comparison
 
-| Capability | `mcpgw` (`v1.0.0`) | `agentgateway` | `ContextForge` | Direct MCP Client |
+| Capability | `mcp-verigate` (`v1.0.0`) | `agentgateway` | `ContextForge` | Direct MCP Client |
 |---|---|---|---|---|
 | **Single-process laptop `stdio` + Team HA (`Postgres`/`Redis`)** | Yes | Proxy binary | Server/DB | No |
 | **Native MCP `2026-07-28` stateless HTTP + `subscriptions/listen`** | Yes | Partial | Partial | Client-dependent |
@@ -134,6 +173,7 @@ uv run mcpgw approvals approve apr_1234567890ab --scope call --db ./mcpgw.db
 ## Documentation & Layout
 
 - [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — local Claude Desktop, team HTTP, and HA Kubernetes/Compose setup
+- [`docs/PYPI_RELEASE.md`](docs/PYPI_RELEASE.md) — TestPyPI & PyPI OIDC Trusted Publisher setup and release workflow guide
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — assets, attacker capabilities, trust boundaries, out-of-scope vectors
 - [`docs/KNOWN_BYPASSES.md`](docs/KNOWN_BYPASSES.md) — `KB-01` (optional semantic judge), `KB-02` (fragment buffer), `KB-03` (Desktop setup), tail anchoring
 - [`docs/POLICY_COOKBOOK.md`](docs/POLICY_COOKBOOK.md) — 10 ready-to-use policy rule patterns
