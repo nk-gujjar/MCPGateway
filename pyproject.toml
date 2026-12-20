@@ -53,9 +53,21 @@ Homepage = "https://github.com/nk-gujjar/MCPGateway"
 Repository = "https://github.com/nk-gujjar/MCPGateway"
 Documentation = "https://github.com/nk-gujjar/MCPGateway/tree/main/docs"
 Issues = "https://github.com/nk-gujjar/MCPGateway/issues"
+Changelog = "https://github.com/nk-gujjar/MCPGateway/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcpgw"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/mcpgw",
+    "tests",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "pyproject.toml",
+]
 
 [tool.ruff]
 line-length = 100
