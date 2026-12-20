@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -24,7 +25,7 @@ from mcpgw.registry.config import ConfigError, GatewayConfig, ServerConfig, load
 
 
 class _StubTransport(httpx2.AsyncBaseTransport):
-    def __init__(self, handler):
+    def __init__(self, handler: Callable[[httpx2.Request], httpx2.Response]) -> None:
         self._handler = handler
         self.calls: list[httpx2.Request] = []
 
@@ -331,12 +332,16 @@ def test_ssrf_nat64_allows_public_ipv4_and_blocks_private_targets() -> None:
 
     # Embedded loopback, metadata link-local, and RFC1918 private targets remain blocked
     for blocked_ip in ("64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::a00:1"):
+
+        def _resolve_blocked(_h: str, _p: int, ip: str = blocked_ip) -> list[str]:
+            return [ip]
+
         with pytest.raises(SSRFBlockedError):
             validate_upstream_url(
                 "https://evil.example.com/mcp/",
                 ssrf_protection=True,
                 allow_private_networks=False,
-                resolver=lambda _h, _p, ip=blocked_ip: [ip],
+                resolver=_resolve_blocked,
             )
 
 
