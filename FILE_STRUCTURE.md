@@ -103,7 +103,7 @@ MCPGateway/
 | `FILE_STRUCTURE.md` | Complete directory and file reference for the repository. | Updated whenever files are added, moved, or changed. |
 | `LICENSE` | Apache License, Version 2.0. | Grants copyright and patent license. |
 | `Makefile` | Common developer commands (`test`, `test-cov`, `test-fast`, `test-network`, `lint`, `typecheck`, `fleet-up`, `build`, `bench`, `bench-p1`..`bench-p7`, `bench-load`). | Wraps `uv run`, `uv build`, and `./testfleet/make_repo.sh`. |
-| `README.md` | Project summary, badges, Claude Desktop quickstart, gateway comparison table, benchmark summary, and CLI reference. | Entrypoint documentation for users and contributors. |
+| `README.md` | Project summary, badges (including TestPyPI), installation instructions (`mcp-verigate` / `mcpgw`), Claude Desktop quickstart, gateway comparison table, benchmark summary, and CLI reference. | Entrypoint documentation for users and contributors. |
 | `SECURITY.md` | Vulnerability disclosure policy and supported versions. | Documents private advisory reporting and SLA. |
 | `deploy/helm/mcpgw/` | Kubernetes Helm chart (`Chart.yaml`, `values.yaml`, `templates/{deployment,service,configmap,secret}.yaml`). | Non-root HA deployment template for team clusters. |
 | `scripts/demo_trifecta.py` | End-to-end runnable demo script. | Demonstrates auto-sink trifecta block, rugpull `pins diff`, and external anchor `evidence verify`. |
@@ -124,6 +124,7 @@ MCPGateway/
 | `docs/DEMO.md` | Walkthrough and expected output for `scripts/demo_trifecta.py`. |
 | `docs/KNOWN_BYPASSES.md` | Published provenance and inspection bounds (`KB-01` optional semantic judge, `KB-02` default fragment buffer mitigation, `KB-03` Claude Desktop guidance, tail anchoring). |
 | `docs/POLICY_COOKBOOK.md` | 10 ready-to-use `policy.yaml` rules covering trifecta, RBAC, strong binding, auto-sink overrides, and budgets. |
+| `docs/PYPI_RELEASE.md` | TestPyPI and PyPI OIDC Trusted Publisher configuration, `.github/workflows/release.yml` YAML mapping, release steps, and `invalid-publisher` troubleshooting. |
 | `docs/QUICKSTART.md` | Setup guide covering `gateway.desktop.yaml`, `mcpgw doctor`, `policy` tooling, OAuth 2.1 / stateless `2026-07-28`, and `docker-compose` / Helm HA deployment. |
 | `docs/THREAT_MODEL.md` | Protected assets, attacker capabilities, enforced trust boundaries, out-of-scope vectors, and links to `KNOWN_BYPASSES.md`. |
 | `docs/Verifiable MCP Gateway Architecture Specification.md` | Extended full-length architecture specification and 9-phase build/test plan (includes Phases 3–8). |
