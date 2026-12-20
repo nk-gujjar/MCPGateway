@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,9 @@ REAL_SECRET_PATTERNS = [
 
 
 def test_package_and_cli_validate_missing(tmp_path: Path) -> None:
-    assert mcpgw.__version__ == "1.0.0"
+    with (REPO_ROOT / "pyproject.toml").open("rb") as f:
+        expected_version = tomllib.load(f)["project"]["version"]
+    assert mcpgw.__version__ == expected_version
     exit_code = cli_main(["validate-config", "--config", str(tmp_path / "missing.yaml")])
     assert exit_code == 1
 

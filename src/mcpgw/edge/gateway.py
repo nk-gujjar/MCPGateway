@@ -30,6 +30,7 @@ from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler, Too
 from mcp.shared.exceptions import MCPError
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from mcpgw import __version__
 from mcpgw.admin.api import build_admin_routes
 from mcpgw.approvals.models import ApprovalRecord, redact_args_preview
 from mcpgw.approvals.webhook import WebhookNotifier
@@ -470,7 +471,7 @@ class GatewayServer:
         self._subscription_bus = InMemorySubscriptionBus()
         self.server: Server[None] = Server(
             "mcpgw",
-            version="1.0.0",
+            version=__version__,
             on_list_tools=self._on_list_tools,
             on_call_tool=self._on_call_tool,
             on_list_resources=self._on_list_resources,

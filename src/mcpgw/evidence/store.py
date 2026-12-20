@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from mcpgw import __version__
 from mcpgw.evidence.canonical import (
     EVIDENCE_SCHEMA_VERSION,
     GENESIS_HASH,
@@ -637,7 +638,7 @@ class EvidenceStore:
                     },
                     "scopeLogs": [
                         {
-                            "scope": {"name": "mcpgw.evidence", "version": "1.0.0"},
+                            "scope": {"name": "mcpgw.evidence", "version": __version__},
                             "logRecords": log_records,
                         }
                     ],

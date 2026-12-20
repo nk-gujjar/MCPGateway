@@ -14,6 +14,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
+from mcpgw import __version__
 from mcpgw.admin.dashboard import render_admin_dashboard_html
 from mcpgw.evidence.store import EvidenceInput
 from mcpgw.identity.models import IdentityRecord
@@ -183,7 +184,7 @@ def build_admin_routes(gateway: GatewayServer) -> list[Route]:
         return JSONResponse(
             {
                 "status": "degraded" if any_open else "ok",
-                "version": "1.0.0",
+                "version": __version__,
                 "mode": gateway.config.mode,
                 "servers": servers,
             }
@@ -300,7 +301,7 @@ def build_admin_routes(gateway: GatewayServer) -> list[Route]:
         tool_names = sorted(t.name for t in gateway.registry.catalog.tools)
         return JSONResponse(
             {
-                "version": "1.0.0",
+                "version": __version__,
                 "mode": gateway.config.mode,
                 "policy_version": gateway.policy.policy_version,
                 "tool_count": len(tool_names),
