@@ -129,7 +129,7 @@ async def run_baseline(
             "node_version": _node_version(),
         },
         "versions": {
-            "mcpgw": pkg_version("mcpgw"),
+            "mcpgw": pkg_version("mcp-verigate"),
             "mcp": pkg_version("mcp"),
             "fleet": load_versions(),
         },

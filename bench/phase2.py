@@ -229,7 +229,7 @@ async def run_phase2_benchmark(
         "generated_at": datetime.now(tz=UTC).isoformat(),
         "iterations_per_tool": iterations,
         "versions": {
-            "mcpgw": pkg_version("mcpgw"),
+            "mcpgw": pkg_version("mcp-verigate"),
             "mcp": pkg_version("mcp"),
         },
         "fast_path_eval": fast_path,

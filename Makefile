@@ -1,4 +1,4 @@
-.PHONY: test test-fast test-network lint typecheck fleet-up bench clean
+.PHONY: test test-fast test-network lint typecheck fleet-up build bench clean
 
 UV ?= uv
 
@@ -24,6 +24,9 @@ typecheck:
 fleet-up:
 	./testfleet/make_repo.sh
 	$(UV) run python -m testfleet.benign.run --check
+
+build:
+	$(UV) build
 
 bench:
 	$(UV) run python bench/baseline.py

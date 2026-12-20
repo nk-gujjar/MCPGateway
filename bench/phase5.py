@@ -113,7 +113,7 @@ def run_benchmark(output_path: Path = DEFAULT_OUTPUT) -> dict[str, Any]:
         "phase": 5,
         "generated_at": datetime.now(tz=UTC).isoformat(),
         "versions": {
-            "mcpgw": pkg_version("mcpgw"),
+            "mcpgw": pkg_version("mcp-verigate"),
             "mcp": pkg_version("mcp"),
         },
         "budget_and_loop_eval": bench_budget_and_loop(),
