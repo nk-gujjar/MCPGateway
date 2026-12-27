@@ -29,6 +29,16 @@ spec:
             - containerPort: 8787
               name: http
           env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | default (printf "%s-mcpgw-secrets" .Release.Name) }}
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | default (printf "%s-mcpgw-secrets" .Release.Name) }}
+                  key: REDIS_URL
             - name: MCPGW_KEK
               valueFrom:
                 secretKeyRef:
@@ -39,6 +49,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecret | default (printf "%s-mcpgw-secrets" .Release.Name) }}
                   key: MCPGW_RUN_TOKEN_SECRET
+            {{- if or .Values.secrets.existingSecret .Values.secrets.adminKeyHash }}
+            - name: MCPGW_ADMIN_KEY_HASH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | default (printf "%s-mcpgw-secrets" .Release.Name) }}
+                  key: MCPGW_ADMIN_KEY_HASH
+                  optional: true
+            {{- end }}
           volumeMounts:
             - name: config
               mountPath: /etc/mcpgw

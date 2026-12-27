@@ -2,6 +2,13 @@
 
 All notable changes to `mcpgw` are documented in this file.
 
+## [1.0.1] - Dynamic Versioning, HA Hardening & Evidence Pruning Integrity
+- **Dynamic package versioning:** Read runtime version dynamically from `mcpgw.__version__` in `admin/api.py`, `edge/gateway.py`, and `evidence/store.py`; synced docs and Helm chart to `1.0.1`.
+- **Verifiable evidence pruning:** `EvidenceStore.prune_older_than()` now deletes only a contiguous prefix and atomically records `(pruned_through_seq, pruned_through_hash)` in `evidence_meta` so `verify_chain()` continues verifying remaining rows and historical checkpoints without false gaps or link mismatches.
+- **HA multi-replica hardening:** Added `RedisJtiRevocationStore` wired into `open_gateway_stores()` / `GatewayServer` for cross-replica run-token `jti` revocation; made `RedisRunStore` fingerprint merging atomic via `WATCH`/`MULTI` (with lock fallback for non-pipelined doubles); offloaded Redis counter/JTI checks and S3 Object Lock uploads via `asyncio.to_thread()`; widened `RunStore` error handling in `GatewayServer` for Postgres/Redis failures.
+- **Memory & privacy hygiene:** Replaced unbounded `_semantic_excerpts` and `_fragment_fallback` dicts in `GatewayServer` with LRU+TTL `_BoundedRunBuffer` cleared on shutdown.
+- **SSRF & packaging:** Added default-on SSRF validation (`ssrf_protection`, `allow_private_networks`, `allow_loopback`) to `WebhookAnchor` and `OpenAICompatibleSemanticJudge` when no custom client is injected; declared `httpx2>=2.18.0` and optional `[s3]` (`boto3>=1.34`) in `pyproject.toml`; updated Helm chart (`DATABASE_URL`/`REDIS_URL` secrets, configurable `identities`/`servers`/`policyRules`, no placeholder secrets).
+
 ## [1.0.0] - Production v1.0.0 Hardening & Verifiability
 - **Licensing & Packaging:** Added Apache-2.0 `LICENSE`, synced package version (`1.0.0` in `pyproject.toml` and `mcpgw.__version__`), added `SECURITY.md`, `CONTRIBUTING.md`, `.github/workflows/release.yml` (PyPI OIDC), and Kubernetes Helm chart (`deploy/helm/mcpgw/`).
 - **Native MCP `2026-07-28` Stateless HTTP:** Added `listen.stateless_http` / `listen.json_response` configuration and `InMemorySubscriptionBus` + `ListenHandler` (`subscriptions/listen` with `ToolsListChanged`) alongside existing handshake-era support.
@@ -15,7 +22,7 @@ All notable changes to `mcpgw` are documented in this file.
 - **Policy Tooling, RBAC, UI, & SIEM Export:** Added `identity` and `role` RBAC matching, `mcpgw policy lint|test|audit-report|simulate`, zero-restart hot reload (mtime watch, `SIGHUP`, `POST /admin/api/policy/reload`), live Admin UI approvals (`POST /admin/api/approvals/{id}/{approve|deny}`), OTLP/JSON SIEM export (`mcpgw evidence export --format otlp`), `mcpgw evidence prune`, and `docs/POLICY_COOKBOOK.md`.
 - **Expanded Benchmarks & Demo:** Expanded MCPSecBench adapter to 34 scenarios (45 total attacks, 60 benign calls) with no-gateway baseline ASR and 95% Wilson CIs (`bench/results/phase-7.{json,md}`), added 50–500 concurrent client load & memory benchmark (`bench/load.py` -> `bench/results/load.{json,md}`), and added runnable `scripts/demo_trifecta.py` (`docs/DEMO.md`).
 
-## [1.0.0] - Phase 8 (Team mode and hardening)
+## [0.8.0] - Phase 8 (Team mode and hardening)
 - Implemented OAuth 2.1 resource-server JWT validation (`mcpgw.identity.oauth.OAuthVerifier`) with strict `alg` allowlist (rejecting `none`/symmetric confusion), required claim checks (`sub`, `exp`, `aud`, `iss`), static/remote JWKS caching, and zero-passthrough client token termination at `_BearerAuthMiddleware`.
 - Implemented gateway-issued HMAC-SHA256 run tokens (`mcpgw.identity.tokens`: `issue_run_token`, `verify_run_token`, `POST /control/run-tokens`, `X-MCPGW-Run-Token` / `_meta["mcpgw/run_token"]`) establishing **`strong`** run binding with clean fallback on tampered/expired/foreign tokens.
 - Implemented AES-256-GCM envelope-encrypted credential broker (`mcpgw.creds`: `EnvAesGcmKms`, `KmsProvider`, `CredentialStore`), outbound attachment on `HttpUpstream`, secret stripping on `StdioUpstream`, `mcpgw creds set|list|rotate-kek` CLI commands, and hot rotation without restarts.

@@ -619,3 +619,186 @@ async def test_load_benchmark_50_clients_smoke(tmp_path: Path) -> None:
     assert sw["total_requests"] == 100
     assert sw["errors"] == 0
     assert sw["throughput_rps"] > 0
+
+
+def test_evidence_prune_preserves_chain_and_checkpoint_verification(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from mcpgw.evidence.keys import generate_ed25519_keypair, load_private_key, load_public_keyring
+
+    ev = EvidenceStore(tmp_path / "prunable.db")
+    priv, pub = tmp_path / "ev.key.pem", tmp_path / "ev.pub.pem"
+    generate_ed25519_keypair(priv, pub)
+    sk = load_private_key(priv)
+    keyring = load_public_keyring([pub])
+
+    old_ts = (datetime.now(tz=UTC) - timedelta(days=60)).isoformat()
+    recent_ts = datetime.now(tz=UTC).isoformat()
+
+    # Include two old rows, a checkpoint over them, and an out-of-order old timestamp after recent.
+    ev.append_sync(
+        EvidenceInput(kind="call", server="fs", tool="read", decision="allow", ts=old_ts)
+    )
+    ev.append_sync(
+        EvidenceInput(kind="call", server="fs", tool="read", decision="allow", ts=old_ts)
+    )
+    cp1 = ev.create_checkpoint_sync(sk)
+    assert cp1 is not None
+    ev.append_sync(
+        EvidenceInput(kind="call", server="fs", tool="read", decision="allow", ts=recent_ts)
+    )
+    ev.append_sync(
+        EvidenceInput(kind="call", server="fs", tool="read", decision="allow", ts=old_ts)
+    )
+    cp2 = ev.create_checkpoint_sync(sk)
+    assert cp2 is not None
+
+    deleted = ev.prune_older_than(30)
+    assert deleted == 2
+    res = ev.verify_chain(public_keys=keyring)
+    assert res.ok is True, res.issues
+    assert res.checked_count == 2
+    assert res.checkpoint_count == 2
+    assert res.last_verified_checkpoint is not None
+    assert res.last_verified_checkpoint.seq_to == 4
+
+    # Appending after pruning continues seamlessly.
+    ev.append_sync(EvidenceInput(kind="call", server="fs", tool="read", decision="allow"))
+    res_after = ev.verify_chain(public_keys=keyring)
+    assert res_after.ok is True, res_after.issues
+    assert res_after.checked_count == 3
+
+    # Deleting a remaining row after the prune baseline must still fail verification.
+    ev._conn.execute("DELETE FROM evidence WHERE seq = 3")
+    ev._conn.commit()
+    tampered = ev.verify_chain(public_keys=keyring)
+    assert tampered.ok is False
+    ev.close()
+
+
+def test_redis_jti_revocation_and_atomic_fingerprint_merge() -> None:
+    import time as _time
+
+    from mcpgw.provenance.fingerprint import fingerprint_text
+    from mcpgw.storage.redis_stores import InMemoryRedis, RedisJtiRevocationStore, RedisRunStore
+
+    redis_cli = InMemoryRedis()
+    rev_a = RedisJtiRevocationStore(redis_cli, key_prefix="test")
+    rev_b = RedisJtiRevocationStore(redis_cli, key_prefix="test")
+    future_exp = int(_time.time()) + 300
+    assert rev_b.is_revoked("jti-1") is False
+    rev_a.revoke("jti-1", exp=future_exp)
+    assert rev_b.is_revoked("jti-1") is True
+
+    # Already-expired jti should not be persisted or reported revoked.
+    rev_a.revoke("jti-old", exp=int(_time.time()) - 10)
+    assert rev_b.is_revoked("jti-old") is False
+
+    # Simulate optimistic WATCH/MULTI conflict retry on real pipeline-capable Redis client.
+    class _WatchError(Exception):
+        pass
+
+    _WatchError.__name__ = "WatchError"
+
+    class _FakePipe:
+        def __init__(self, inner: InMemoryRedis, state: dict[str, int]) -> None:
+            self._inner = inner
+            self._state = state
+            self._ops: list[tuple[str, str, bytes, int | None]] = []
+
+        def watch(self, key: str) -> None:
+            del key
+
+        def get(self, key: str) -> bytes | None:
+            return self._inner.get(key)
+
+        def multi(self) -> None:
+            self._ops.clear()
+
+        def set(self, key: str, val: bytes, ex: int | None = None) -> None:
+            self._ops.append(("set", key, val, ex))
+
+        def execute(self) -> None:
+            if self._state["conflicts"] > 0:
+                self._state["conflicts"] -= 1
+                raise _WatchError("concurrent write")
+            for _, k, v, ex in self._ops:
+                self._inner.set(k, v, ex=ex)
+
+        def reset(self) -> None:
+            self._ops.clear()
+
+    class _PipelinedRedis(InMemoryRedis):
+        def __init__(self) -> None:
+            super().__init__()
+            self._state = {"conflicts": 1}
+
+        def pipeline(self) -> _FakePipe:
+            return _FakePipe(self, self._state)
+
+    piped = _PipelinedRedis()
+    store = RedisRunStore(piped, key_prefix="test")
+    fp1 = fingerprint_text("CANARY-ALPHA-1234")
+    fp2 = fingerprint_text("CANARY-BETA-5678")
+    store.record_labels_sync(
+        "r1", identity="u1", binding="strong", labels=["private"], fingerprints=fp1
+    )
+    store.record_labels_sync(
+        "r1", identity="u1", binding="strong", labels=["private"], fingerprints=fp2
+    )
+    prov = store.get_run_provenance_sync("r1")
+    assert prov is not None
+    assert fp1.tokens.issubset(prov.fingerprints.tokens)
+    assert fp2.tokens.issubset(prov.fingerprints.tokens)
+    assert piped._state["conflicts"] == 0
+
+
+def test_bounded_run_buffer_lru_ttl_and_clear() -> None:
+    import time as _time
+
+    from mcpgw.edge.gateway import _BoundedRunBuffer
+
+    buf = _BoundedRunBuffer(max_runs=2, ttl_s=1.0, max_items=2)
+    buf.append("r1", "a")
+    buf.append("r1", "b")
+    buf.append("r1", "c")
+    assert buf.get_list("r1") == ["b", "c"]
+    buf.append("r2", "x")
+    # Touch r1 so r2 is evicted next.
+    assert buf.get_list("r1") == ["b", "c"]
+    buf.append("r3", "y")
+    assert buf.get_list("r2") == []
+    assert buf.get_list("r1") == ["b", "c"]
+    assert buf.get_list("r3") == ["y"]
+
+    buf.clear()
+    assert buf.get_list("r1") == []
+
+    short_buf = _BoundedRunBuffer(max_runs=4, ttl_s=1.0, max_items=4)
+    short_buf.append("exp", "secret")
+    # Force entry expiry without waiting.
+    old_exp, q = short_buf._entries["exp"]
+    short_buf._entries["exp"] = (_time.monotonic() - 1.0, q)
+    assert short_buf.get_list("exp") == []
+
+
+@pytest.mark.asyncio
+async def test_webhook_anchor_and_semantic_judge_ssrf_blocked() -> None:
+    from mcpgw.edge.errors import UpstreamError
+    from mcpgw.evidence.store import CheckpointRow
+
+    cp = CheckpointRow(1, 1, 1, "abc", "2026-12-16T00:00:00Z", "k1", b"\x01")
+    with pytest.raises(UpstreamError):
+        await WebhookAnchor("http://169.254.169.254/latest/meta-data/").publish(cp)
+    with pytest.raises(UpstreamError):
+        await WebhookAnchor("http://127.0.0.1:9999/hook").publish(cp)
+
+    judge = OpenAICompatibleSemanticJudge(endpoint="http://169.254.169.254/v1/chat/completions")
+    with pytest.raises(UpstreamError):
+        await judge.evaluate(
+            run_id="r1",
+            server="sink",
+            tool="send_email",
+            labeled_excerpts=["secret"],
+            arguments_text="payload",
+        )

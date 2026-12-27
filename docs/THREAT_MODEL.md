@@ -1,6 +1,6 @@
 # mcpgw Security Architecture & Threat Model
 
-This document defines the assets `mcpgw` protects, attacker capabilities assumed in scope, enforced trust boundaries in `v1.0.0`, deployment assumptions, and explicit out-of-scope vectors. For deterministic provenance bounds and mitigations, see [`docs/KNOWN_BYPASSES.md`](KNOWN_BYPASSES.md).
+This document defines the assets `mcpgw` protects, attacker capabilities assumed in scope, enforced trust boundaries in `v1.0.1`, deployment assumptions, and explicit out-of-scope vectors. For deterministic provenance bounds and mitigations, see [`docs/KNOWN_BYPASSES.md`](KNOWN_BYPASSES.md).
 
 ---
 

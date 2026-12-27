@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import json
 import threading
 import time
@@ -224,6 +225,7 @@ class RedisRunStore:
         self.ttl_s = ttl_s
         self.max_fingerprints_per_run = max_fingerprints_per_run
         self._owns_client = False
+        self._fp_lock = threading.Lock()
 
     def close(self) -> None:
         if self._owns_client:
@@ -378,6 +380,46 @@ class RedisRunStore:
 
         if fingerprints:
             fk = self._fp_key(run_id)
+            self._merge_fingerprints_atomic(fk, fingerprints, ex=eff_ttl)
+
+    def _merge_fingerprints_atomic(
+        self,
+        fk: str,
+        fingerprints: FingerprintSet,
+        *,
+        ex: int,
+    ) -> None:
+        """Merge packed fingerprints without losing concurrent updates across replicas."""
+        pipe_factory = getattr(self.client, "pipeline", None)
+        if callable(pipe_factory):
+            for _ in range(8):
+                pipe = pipe_factory()
+                try:
+                    pipe.watch(fk)
+                    existing_blob = pipe.get(fk)
+                    prev_fp = (
+                        unpack_fingerprints(existing_blob)
+                        if isinstance(existing_blob, bytes) and existing_blob
+                        else FingerprintSet()
+                    )
+                    capped = cap_fingerprints_for_budget(
+                        len(prev_fp),
+                        fingerprints,
+                        max_per_run=self.max_fingerprints_per_run,
+                    )
+                    merged = prev_fp.union(capped)
+                    pipe.multi()
+                    pipe.set(fk, pack_fingerprints(merged), ex=ex)
+                    pipe.execute()
+                    return
+                except Exception as exc:
+                    if type(exc).__name__ == "WatchError":
+                        continue
+                    raise
+                finally:
+                    with contextlib.suppress(Exception):
+                        pipe.reset()
+        with self._fp_lock:
             existing_blob = self.client.get(fk)
             prev_fp = (
                 unpack_fingerprints(existing_blob)
@@ -390,7 +432,7 @@ class RedisRunStore:
                 max_per_run=self.max_fingerprints_per_run,
             )
             merged = prev_fp.union(capped)
-            self.client.set(fk, pack_fingerprints(merged), ex=eff_ttl)
+            self.client.set(fk, pack_fingerprints(merged), ex=ex)
 
     async def record_labels(
         self,
@@ -550,3 +592,24 @@ class RedisCounterStore:
         self.client.rpush(lk, json.dumps(now))
         self.client.ltrim(lk, -64, -1)
         self.client.expire(lk, ttl_s)
+
+
+class RedisJtiRevocationStore:
+    """Shared Redis-backed run-token ``jti`` revocation list for multi-replica HA."""
+
+    def __init__(self, client: RedisLike, *, key_prefix: str = "mcpgw") -> None:
+        self.client = client
+        self.prefix = key_prefix.rstrip(":")
+
+    def _key(self, jti: str) -> str:
+        return f"{self.prefix}:revoked_jti:{jti}"
+
+    def revoke(self, jti: str, *, exp: int) -> None:
+        ttl = int(exp) - int(time.time())
+        if ttl <= 0:
+            return
+        self.client.set(self._key(jti), "1", ex=ttl)
+
+    def is_revoked(self, jti: str, *, now: float | None = None) -> bool:
+        del now
+        return self.client.get(self._key(jti)) is not None

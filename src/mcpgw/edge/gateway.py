@@ -12,7 +12,7 @@ import sqlite3
 import time
 import uuid
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -46,6 +46,7 @@ from mcpgw.identity.auth import Authenticator, build_run_context
 from mcpgw.identity.models import IdentityRecord, RunContext
 from mcpgw.identity.oauth import OAuthVerifier
 from mcpgw.identity.tokens import (
+    JtiRevocationStore,
     MemoryJtiRevocationStore,
     resolve_run_token_secret,
     verify_run_token,
@@ -90,9 +91,53 @@ from mcpgw.registry.config import (
 from mcpgw.registry.registry import UpstreamLike, UpstreamRegistry
 from mcpgw.storage import (
     RedisCounterStore,
+    RedisJtiRevocationStore,
     RedisLike,
     open_gateway_stores,
 )
+
+
+class _BoundedRunBuffer:
+    """LRU + TTL bounded per-run in-memory deque buffer preventing unbounded retention."""
+
+    def __init__(self, *, max_runs: int = 1024, ttl_s: float = 3600.0, max_items: int = 8) -> None:
+        self._max_runs = max(1, max_runs)
+        self._ttl_s = max(1.0, ttl_s)
+        self._max_items = max(1, max_items)
+        self._entries: OrderedDict[str, tuple[float, deque[str]]] = OrderedDict()
+
+    def _evict(self, now: float) -> None:
+        expired = [k for k, (exp, _) in self._entries.items() if exp <= now]
+        for k in expired:
+            self._entries.pop(k, None)
+        while len(self._entries) > self._max_runs:
+            self._entries.popitem(last=False)
+
+    def append(self, run_id: str, value: str, *, max_items: int | None = None) -> None:
+        now = time.monotonic()
+        self._evict(now)
+        existing = self._entries.pop(run_id, None)
+        cap = max(1, max_items if max_items is not None else self._max_items)
+        buf = existing[1] if existing is not None else deque(maxlen=cap)
+        buf.append(value)
+        self._entries[run_id] = (now + self._ttl_s, buf)
+        self._evict(now)
+
+    def get_list(self, run_id: str) -> list[str]:
+        now = time.monotonic()
+        item = self._entries.get(run_id)
+        if item is None:
+            return []
+        exp, buf = item
+        if exp <= now:
+            self._entries.pop(run_id, None)
+            return []
+        self._entries.move_to_end(run_id)
+        return list(buf)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
 
 logger = logging.getLogger("mcpgw.gateway")
 
@@ -334,10 +379,6 @@ class GatewayServer:
         else:
             self.policy = Policy(version=1, policy_version="0" * 12, default_decision="deny")
 
-        self._jti_revocations = MemoryJtiRevocationStore()
-        self._fragment_fallback: dict[str, deque[str]] = {}
-        self._semantic_excerpts: dict[str, deque[str]] = {}
-
         resolved_storage = _resolve_storage_path(config.storage.url, config_dir)
         runs_cfg = config.runs or RunsConfig()
         self._runs_cfg = runs_cfg
@@ -348,11 +389,29 @@ class GatewayServer:
         self._evidence_cfg = config.evidence or EvidenceConfig()
         self._obs_cfg = config.observability or ObservabilityConfig()
 
+        self._fragment_fallback = _BoundedRunBuffer(
+            max_runs=1024,
+            ttl_s=runs_cfg.ttl_s,
+            max_items=runs_cfg.fragment_buffer_calls,
+        )
+        self._semantic_excerpts = _BoundedRunBuffer(
+            max_runs=1024,
+            ttl_s=min(runs_cfg.ttl_s, runs_cfg.idle_window_s),
+            max_items=8,
+        )
+
         stores = open_gateway_stores(
             config,
             resolved_storage_url=resolved_storage,
             redis_client=redis_client,
         )
+        self._jti_revocations: JtiRevocationStore
+        if stores.jti_revocations is not None:
+            self._jti_revocations = stores.jti_revocations
+        elif redis_client is not None:
+            self._jti_revocations = RedisJtiRevocationStore(redis_client)
+        else:
+            self._jti_revocations = MemoryJtiRevocationStore()
         self._owns_evidence = evidence is None
         if evidence is not None:
             stores.evidence.close()
@@ -452,6 +511,9 @@ class GatewayServer:
             api_key_env=self._inspection_cfg.semantic_judge_api_key_env,
             threshold=self._inspection_cfg.semantic_judge_threshold,
             timeout_s=self._inspection_cfg.semantic_judge_timeout_s,
+            ssrf_protection=self._inspection_cfg.semantic_judge_ssrf_protection,
+            allow_private_networks=self._inspection_cfg.semantic_judge_allow_private_networks,
+            allow_loopback=self._inspection_cfg.semantic_judge_allow_loopback,
         )
         upstreams = {
             server_cfg.alias: create_upstream(
@@ -666,16 +728,24 @@ class GatewayServer:
         identity = self._resolve_identity(ctx)
         req_id = str(ctx.request_id) if ctx.request_id is not None else None
         raw_run_token = _extract_client_run_token(ctx, params_meta)
-        token_claims = (
-            verify_run_token(
-                raw_run_token,
-                self._run_token_secret,
-                expected_identity=identity.id,
-                revocation_store=self._jti_revocations,
-            )
-            if raw_run_token is not None
-            else None
-        )
+        if raw_run_token is not None:
+            if isinstance(self._jti_revocations, RedisJtiRevocationStore):
+                token_claims = await asyncio.to_thread(
+                    verify_run_token,
+                    raw_run_token,
+                    self._run_token_secret,
+                    expected_identity=identity.id,
+                    revocation_store=self._jti_revocations,
+                )
+            else:
+                token_claims = verify_run_token(
+                    raw_run_token,
+                    self._run_token_secret,
+                    expected_identity=identity.id,
+                    revocation_store=self._jti_revocations,
+                )
+        else:
+            token_claims = None
         client_run_id = (
             token_claims.run_id
             if token_claims is not None
@@ -733,7 +803,7 @@ class GatewayServer:
                 True,
             )
 
-    def _eval_fast_with_limits(
+    async def _eval_fast_with_limits(
         self,
         run_ctx: RunContext,
         op: Operation,
@@ -768,7 +838,8 @@ class GatewayServer:
             rk = _run_budget_key(run_ctx, lim.id)
             tk = _tool_budget_key(run_ctx, op, lim.id)
             lk = _loop_key(run_ctx, op, lim.id)
-            rc, tc, ts_list = self._shared_counters.get_snapshot(
+            rc, tc, ts_list = await asyncio.to_thread(
+                self._shared_counters.get_snapshot,
                 scope_key=rk,
                 tool_key=tk,
                 sig_key=lk,
@@ -789,7 +860,8 @@ class GatewayServer:
         self._counters = consume_limits(self.policy, run_ctx, op, snapshot, now=now)
         if decision.verdict != "deny":
             for lim in matching_limits:
-                self._shared_counters.increment(
+                await asyncio.to_thread(
+                    self._shared_counters.increment,
                     scope_key=_run_budget_key(run_ctx, lim.id),
                     tool_key=_tool_budget_key(run_ctx, op, lim.id),
                     sig_key=_loop_key(run_ctx, op, lim.id),
@@ -1323,7 +1395,7 @@ class GatewayServer:
                 },
             ) as pol_span:
                 try:
-                    decision = self._eval_fast_with_limits(run_ctx, op, mode=mode)
+                    decision = await self._eval_fast_with_limits(run_ctx, op, mode=mode)
                 except Exception as exc:
                     logger.warning(
                         "Fast-path policy error for %s.%s: %s", alias, original_tool, exc
@@ -1430,7 +1502,7 @@ class GatewayServer:
                     if run_ctx.run_id is not None and not run_store_degraded:
                         try:
                             run_prov = await self.runs.get_run_provenance(run_ctx.run_id)
-                        except (sqlite3.Error, OSError) as exc:
+                        except Exception as exc:
                             logger.warning(
                                 "RunStore read error for run_id=%s: %s", run_ctx.run_id, exc
                             )
@@ -1479,7 +1551,7 @@ class GatewayServer:
                                         max_calls=self._runs_cfg.fragment_buffer_calls,
                                     )
                             else:
-                                recent_frags = list(self._fragment_fallback.get(run_ctx.run_id, ()))
+                                recent_frags = self._fragment_fallback.get_list(run_ctx.run_id)
                             frag_res = check_fragmented_flow(
                                 recent_frags,
                                 arguments,
@@ -1591,9 +1663,12 @@ class GatewayServer:
                     and bool(tags & _SINK_TAGS)
                     and not flow_res.flow_match
                     and run_ctx.run_id is not None
-                    and ("private" in run_labels_set or run_ctx.run_id in self._semantic_excerpts)
+                    and (
+                        "private" in run_labels_set
+                        or bool(self._semantic_excerpts.get_list(run_ctx.run_id))
+                    )
                 ):
-                    excerpts = list(self._semantic_excerpts.get(run_ctx.run_id, ()))
+                    excerpts = self._semantic_excerpts.get_list(run_ctx.run_id)
                     if excerpts:
                         arg_flat = json.dumps(extract_leaf_fields(arguments), sort_keys=True)
                         try:
@@ -1885,9 +1960,10 @@ class GatewayServer:
                     )
                     run_labels_set = run_labels_set | added_labels
                     if self._semantic_judge is not None and res_insp.extracted_text:
-                        buf = self._semantic_excerpts.setdefault(run_ctx.run_id, deque(maxlen=8))
-                        buf.append(res_insp.extracted_text[:1024])
-                except (sqlite3.Error, OSError) as exc:
+                        self._semantic_excerpts.append(
+                            run_ctx.run_id, res_insp.extracted_text[:1024]
+                        )
+                except Exception as exc:
                     logger.warning("RunStore write error for run_id=%s: %s", run_ctx.run_id, exc)
                     findings_list.append("run_store_unavailable")
 
@@ -1909,11 +1985,11 @@ class GatewayServer:
                                 max_chars=self._runs_cfg.fragment_buffer_chars,
                             )
                     else:
-                        fbuf = self._fragment_fallback.setdefault(
+                        self._fragment_fallback.append(
                             run_ctx.run_id,
-                            deque(maxlen=self._runs_cfg.fragment_buffer_calls),
+                            frag_json[: self._runs_cfg.fragment_buffer_chars],
+                            max_items=self._runs_cfg.fragment_buffer_calls,
                         )
-                        fbuf.append(frag_json[: self._runs_cfg.fragment_buffer_chars])
 
         recorded = await self._record_call(
             run_ctx=run_ctx,
@@ -2119,6 +2195,8 @@ class GatewayServer:
                 self._telemetry.shutdown()
             else:
                 self._telemetry.force_flush()
+            self._fragment_fallback.clear()
+            self._semantic_excerpts.clear()
             await self.registry.close_all()
             if self._owns_evidence:
                 self.evidence.close()

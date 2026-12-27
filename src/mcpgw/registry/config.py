@@ -96,6 +96,9 @@ class InspectionConfig(BaseModel):
     semantic_judge_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
     semantic_judge_action: Literal["audit", "ask", "deny"] = "ask"
     semantic_judge_timeout_s: float = Field(default=5.0, gt=0)
+    semantic_judge_ssrf_protection: bool = True
+    semantic_judge_allow_private_networks: bool = False
+    semantic_judge_allow_loopback: bool = False
 
 
 class FailureModesConfig(BaseModel):
@@ -147,6 +150,9 @@ class CheckpointAnchorConfig(BaseModel):
     region: str | None = None
     object_lock_mode: Literal["GOVERNANCE", "COMPLIANCE"] = "GOVERNANCE"
     retain_days: int = Field(default=365, ge=1)
+    ssrf_protection: bool = True
+    allow_private_networks: bool = False
+    allow_loopback: bool = False
 
     @model_validator(mode="after")
     def _validate_anchor_fields(self) -> CheckpointAnchorConfig:
