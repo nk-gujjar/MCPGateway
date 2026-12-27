@@ -8,7 +8,7 @@
 
 A **verifiable MCP gateway**: one MCP endpoint in front of every MCP server a client uses, with run-scoped provenance, tool definition pinning, deterministic policy enforcement, encrypted credential brokering, and Ed25519-signed, externally anchored evidence.
 
-> **Version `1.0.0`** — Distributed as **`mcp-verigate`** (Python import package `mcpgw`; CLI commands `mcp-verigate` and `mcpgw`). Supports dual-era MCP (`2025-11-25` handshake + native `2026-07-28` stateless HTTP & `subscriptions/listen`), local `stdio` and Team HA (`PostgreSQL` + `Redis` + Helm/Docker), SSRF/TLS pinning, and a reproducible MCPSecBench + concurrent load benchmark.
+> **Version `1.0.1`** — Distributed as **`mcp-verigate`** (Python import package `mcpgw`; CLI commands `mcp-verigate` and `mcpgw`). Supports dual-era MCP (`2025-11-25` handshake + native `2026-07-28` stateless HTTP & `subscriptions/listen`), local `stdio` and Team HA (`PostgreSQL` + `Redis` + Helm/Docker), SSRF/TLS pinning, and a reproducible MCPSecBench + concurrent load benchmark.
 
 ---
 
@@ -84,7 +84,7 @@ See [`docs/DEMO.md`](docs/DEMO.md) and run `uv run python scripts/demo_trifecta.
 
 ## Gateway Comparison
 
-| Capability | `mcp-verigate` (`v1.0.0`) | `agentgateway` | `ContextForge` | Direct MCP Client |
+| Capability | `mcp-verigate` (`v1.0.1`) | `agentgateway` | `ContextForge` | Direct MCP Client |
 |---|---|---|---|---|
 | **Single-process laptop `stdio` + Team HA (`Postgres`/`Redis`)** | Yes | Proxy binary | Server/DB | No |
 | **Native MCP `2026-07-28` stateless HTTP + `subscriptions/listen`** | Yes | Partial | Partial | Client-dependent |

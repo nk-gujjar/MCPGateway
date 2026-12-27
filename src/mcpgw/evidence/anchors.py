@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -89,13 +90,28 @@ class WebhookAnchor:
         secret: str | None = None,
         timeout_s: float = 5.0,
         client: httpx2.AsyncClient | None = None,
+        ssrf_protection: bool = True,
+        allow_private_networks: bool = False,
+        allow_loopback: bool = False,
     ) -> None:
         self.url = url
         self.secret = secret
         self.timeout_s = timeout_s
         self._client = client
+        self.ssrf_protection = ssrf_protection
+        self.allow_private_networks = allow_private_networks
+        self.allow_loopback = allow_loopback
 
     async def publish(self, checkpoint: CheckpointRow) -> AnchorRecord:
+        if self._client is None and self.ssrf_protection:
+            from mcpgw.edge.network import validate_upstream_url
+
+            await asyncio.to_thread(
+                validate_upstream_url,
+                self.url,
+                allow_private_networks=self.allow_private_networks,
+                allow_loopback=self.allow_loopback,
+            )
         rec = AnchorRecord.from_checkpoint(checkpoint)
         body = canonical_json(rec.to_dict()).encode("utf-8")
         headers = {"Content-Type": "application/json"}
@@ -145,15 +161,20 @@ class S3ObjectLockAnchor:
         rec = AnchorRecord.from_checkpoint(checkpoint)
         key = f"{self.prefix}/cp_{checkpoint.seq_from:012d}_{checkpoint.seq_to:012d}.json"
         retain_until = datetime.now(tz=UTC) + timedelta(days=self.retain_days)
-        client = self._get_client()
-        client.put_object(
-            Bucket=self.bucket,
-            Key=key,
-            Body=canonical_json(rec.to_dict()).encode("utf-8"),
-            ContentType="application/json",
-            ObjectLockMode=self.object_lock_mode,
-            ObjectLockRetainUntilDate=retain_until,
-        )
+        body = canonical_json(rec.to_dict()).encode("utf-8")
+
+        def _put() -> None:
+            client = self._get_client()
+            client.put_object(
+                Bucket=self.bucket,
+                Key=key,
+                Body=body,
+                ContentType="application/json",
+                ObjectLockMode=self.object_lock_mode,
+                ObjectLockRetainUntilDate=retain_until,
+            )
+
+        await asyncio.to_thread(_put)
         return rec
 
 
@@ -172,7 +193,15 @@ def build_checkpoint_anchors(
             anchors.append(FileAppendAnchor(p))
         elif cfg.type == "webhook" and cfg.url:
             sec = os.environ.get(cfg.secret_env) if cfg.secret_env else None
-            anchors.append(WebhookAnchor(cfg.url, secret=sec))
+            anchors.append(
+                WebhookAnchor(
+                    cfg.url,
+                    secret=sec,
+                    ssrf_protection=cfg.ssrf_protection,
+                    allow_private_networks=cfg.allow_private_networks,
+                    allow_loopback=cfg.allow_loopback,
+                )
+            )
         elif cfg.type == "s3_object_lock" and cfg.bucket:
             anchors.append(
                 S3ObjectLockAnchor(

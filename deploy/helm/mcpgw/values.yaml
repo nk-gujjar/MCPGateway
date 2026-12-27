@@ -2,7 +2,7 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/nk-gujjar/mcpgw
-  tag: "1.0.0"
+  tag: "1.0.1"
   pullPolicy: IfNotPresent
 
 service:
@@ -12,13 +12,36 @@ service:
 gateway:
   mode: enforce
   statelessHttp: true
-  postgresUrl: "postgresql://mcpgw:CHANGE_ME@postgres:5432/mcpgw"
+  postgresUrl: ""
   redisUrl: "redis://redis:6379/0"
+  adminEnabled: true
+  adminGroups:
+    - admins
+  identities: []
+  # Example:
+  # - id: admin-user
+  #   groups: [admins]
+  #   auth:
+  #     type: api_key
+  #     key_hash: "${MCPGW_ADMIN_KEY_HASH}"
+  servers: []
+  # Example:
+  # - alias: github
+  #   transport: http
+  #   url: https://api.githubcopilot.com/mcp/
+  #   trust_tier: medium
+  #   credential_ref: github-pat
+  policyRules: []
+  # Example:
+  # - id: allow-admins-github
+  #   match: { group: admins, server: github }
+  #   decision: allow
 
 secrets:
   existingSecret: ""
   kek: ""
   runTokenSecret: ""
+  adminKeyHash: ""
 
 resources:
   requests:

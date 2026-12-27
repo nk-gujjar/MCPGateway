@@ -1,4 +1,4 @@
-# mcpgw: Architecture (v1.0.0)
+# mcpgw: Architecture (v1.0.1)
 
 A verifiable MCP gateway. One MCP endpoint in front of every MCP server a client uses.
 
@@ -13,7 +13,7 @@ A verifiable MCP gateway. One MCP endpoint in front of every MCP server a client
 2. *Lightweight deployment:* one process on a laptop (stdio entrypoint), the same code in a team container or Helm chart, optional HA mode with Redis & Postgres.
 3. *Native MCP 2026-07-28 + handshake dual-era support:* `mcp==2.3.0` dual-era `Server` supporting both handshake-era sessions (`2025-03-26` / `2025-11-25`) and `2026-07-28` stateless HTTP envelopes (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `subscriptions/listen`, `listen.stateless_http: true`).
 
-**In scope (v1.0.0):** MCP tools; Streamable HTTP (stateful & stateless `2026-07-28`) and stdio inbound; HTTP (with SSRF/DNS-rebinding/TLS pinning) and stdio upstreams; identity/RBAC (`identity`, `group`, `role`), API-key lifecycle & `jti` revocation, auto-sink tagging + `mcpgw doctor`, policy tooling & hot reload, sampling/elicitation/resource/prompt surface guards, provenance (including cross-call fragment buffer & optional async semantic judge), approvals (CLI/Slack/Admin UI), externally anchored evidence, SIEM OTLP export, observability, and benchmark harness.
+**In scope (v1.0.1):** MCP tools; Streamable HTTP (stateful & stateless `2026-07-28`) and stdio inbound; HTTP (with SSRF/DNS-rebinding/TLS pinning) and stdio upstreams; identity/RBAC (`identity`, `group`, `role`), API-key lifecycle & Redis-backed/in-memory `jti` revocation, auto-sink tagging + `mcpgw doctor`, policy tooling & hot reload, sampling/elicitation/resource/prompt surface guards, provenance (including cross-call fragment buffer & optional async semantic judge with bounded TTL buffer), approvals (CLI/Slack/Admin UI), externally anchored evidence with prune-safe baseline verification, SIEM OTLP export, observability, and benchmark harness.
 
 **Out of scope:** LLM routing, A2A, hosting arbitrary server workloads, marketplace UI, full resource/prompt pass-through (guarded and denied explicitly with reason codes), any guarantee of catching all semantic prompt injection without the optional judge tier.
 
@@ -335,7 +335,7 @@ Denials and errors for `tools/call` return a tool result with `isError=true` and
 
 ## 12. Performance and failure behavior
 
-Measured on `v1.0.0`: added per-call latency `0.350 ms` p50 / `0.920 ms` p95 across 45 attack scenarios; SQLite stateless HTTP load sustains `239–287 RPS` (`9.15 ms` p99 at 500 concurrent clients, `95.4 MB` RSS, `0` errors).
+Measured on `v1.0.0` (unchanged hot path in `v1.0.1`): added per-call latency `0.350 ms` p50 / `0.920 ms` p95 across 45 attack scenarios; SQLite stateless HTTP load sustains `239–287 RPS` (`9.15 ms` p99 at 500 concurrent clients, `95.4 MB` RSS, `0` errors).
 
 | Failure | high-risk tool | medium | low |
 |---|---|---|---|

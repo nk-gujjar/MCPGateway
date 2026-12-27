@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -162,6 +163,9 @@ class OpenAICompatibleSemanticJudge:
         threshold: float = 0.75,
         timeout_s: float = 5.0,
         client: httpx2.AsyncClient | None = None,
+        ssrf_protection: bool = True,
+        allow_private_networks: bool = False,
+        allow_loopback: bool = False,
     ) -> None:
         self.endpoint = endpoint
         self.model = model
@@ -169,6 +173,9 @@ class OpenAICompatibleSemanticJudge:
         self.threshold = threshold
         self.timeout_s = timeout_s
         self._client = client
+        self.ssrf_protection = ssrf_protection
+        self.allow_private_networks = allow_private_networks
+        self.allow_loopback = allow_loopback
 
     async def evaluate(
         self,
@@ -185,6 +192,15 @@ class OpenAICompatibleSemanticJudge:
                 score=0.0,
                 reason="no_labeled_context",
                 model=self.model,
+            )
+        if self._client is None and self.ssrf_protection:
+            from mcpgw.edge.network import validate_upstream_url
+
+            await asyncio.to_thread(
+                validate_upstream_url,
+                self.endpoint,
+                allow_private_networks=self.allow_private_networks,
+                allow_loopback=self.allow_loopback,
             )
 
         context_block = "\n---\n".join(ex[:1024] for ex in labeled_excerpts[:4])
@@ -233,6 +249,9 @@ def build_semantic_judge(
     api_key_env: str = "OPENAI_API_KEY",
     threshold: float = 0.75,
     timeout_s: float = 5.0,
+    ssrf_protection: bool = True,
+    allow_private_networks: bool = False,
+    allow_loopback: bool = False,
 ) -> SemanticJudge | None:
     """Instantiate configured semantic judge when enabled, else None."""
     if not enabled:
@@ -244,5 +263,8 @@ def build_semantic_judge(
             api_key=os.environ.get(api_key_env, ""),
             threshold=threshold,
             timeout_s=timeout_s,
+            ssrf_protection=ssrf_protection,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
         )
     return LocalConceptSemanticJudge(threshold=threshold)

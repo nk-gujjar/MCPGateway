@@ -13,7 +13,13 @@ from mcpgw.evidence.store import EvidenceStore
 from mcpgw.pins.store import PinStore
 from mcpgw.provenance.store import RunStore
 from mcpgw.registry.config import CredentialsConfig, GatewayConfig, RedisConfig, RunsConfig
-from mcpgw.storage.redis_stores import InMemoryRedis, RedisCounterStore, RedisLike, RedisRunStore
+from mcpgw.storage.redis_stores import (
+    InMemoryRedis,
+    RedisCounterStore,
+    RedisJtiRevocationStore,
+    RedisLike,
+    RedisRunStore,
+)
 from mcpgw.storage.sqlalchemy_stores import (
     SqlAlchemyApprovalStore,
     SqlAlchemyEvidenceStore,
@@ -45,6 +51,7 @@ class GatewayStores:
     approvals: ApprovalStore | SqlAlchemyApprovalStore
     credentials: CredentialStore
     counters: RedisCounterStore | None = None
+    jti_revocations: RedisJtiRevocationStore | None = None
 
     def close(self) -> None:
         self.evidence.close()
@@ -100,6 +107,7 @@ def open_gateway_stores(
         )
 
     counters: RedisCounterStore | None = None
+    jti_revocations: RedisJtiRevocationStore | None = None
     runs_store: Any = sql_runs
     if redis_client is not None or config.storage.redis is not None:
         r_cfg = config.storage.redis or RedisConfig()
@@ -114,6 +122,7 @@ def open_gateway_stores(
         if redis_client is None:
             runs_store._owns_client = True
         counters = RedisCounterStore(r_cli, key_prefix=r_cfg.key_prefix)
+        jti_revocations = RedisJtiRevocationStore(r_cli, key_prefix=r_cfg.key_prefix)
 
     return GatewayStores(
         evidence=evidence,
@@ -122,6 +131,7 @@ def open_gateway_stores(
         approvals=approvals,
         credentials=credentials,
         counters=counters,
+        jti_revocations=jti_revocations,
     )
 
 
@@ -129,6 +139,7 @@ __all__ = [
     "GatewayStores",
     "InMemoryRedis",
     "RedisCounterStore",
+    "RedisJtiRevocationStore",
     "RedisLike",
     "RedisRunStore",
     "SqlAlchemyApprovalStore",

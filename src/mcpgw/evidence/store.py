@@ -61,6 +61,13 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 );
 """
 
+_CREATE_EVIDENCE_META_SQL = """
+CREATE TABLE IF NOT EXISTS evidence_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+"""
+
 IssueKind = Literal[
     "gap",
     "link_mismatch",
@@ -313,6 +320,7 @@ class EvidenceStore:
         self._conn.execute("PRAGMA synchronous=FULL;")
         self._conn.execute(_CREATE_EVIDENCE_SQL)
         self._conn.execute(_CREATE_CHECKPOINTS_SQL)
+        self._conn.execute(_CREATE_EVIDENCE_META_SQL)
         self._migrate_schema()
         self._conn.commit()
         self._write_lock = asyncio.Lock()
@@ -646,11 +654,30 @@ class EvidenceStore:
             ]
         }
 
+    def _read_prune_baseline(self) -> tuple[int, str]:
+        """Return ``(pruned_through_seq, pruned_through_hash)`` recorded by prior pruning."""
+        rows = dict(
+            self._conn.execute(
+                "SELECT key, value FROM evidence_meta "
+                "WHERE key IN ('pruned_through_seq', 'pruned_through_hash')"
+            ).fetchall()
+        )
+        raw_seq = rows.get("pruned_through_seq")
+        raw_hash = rows.get("pruned_through_hash")
+        if raw_seq is None or raw_hash is None:
+            return 0, GENESIS_HASH
+        return int(raw_seq), str(raw_hash)
+
     def prune_older_than(self, retention_days: int) -> int:
-        """Delete evidence rows older than ``retention_days`` while preserving latest chain tail."""
+        """Delete a contiguous prefix older than ``retention_days`` while keeping chain integrity.
+
+        Records ``(pruned_through_seq, pruned_through_hash)`` in ``evidence_meta`` atomically
+        so ``verify_chain`` continues to validate all remaining rows and historical checkpoints.
+        """
         if retention_days <= 0:
             raise ValueError("retention_days must be positive")
-        cutoff = (datetime.now(tz=UTC) - timedelta(days=retention_days)).isoformat()
+        now_dt = datetime.now(tz=UTC)
+        cutoff = (now_dt - timedelta(days=retention_days)).isoformat()
         cur = self._conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
         try:
@@ -660,10 +687,37 @@ class EvidenceStore:
             if max_seq <= 1:
                 self._conn.commit()
                 return 0
+
+            # Delete only a contiguous prefix so out-of-order timestamps cannot create holes.
+            first_kept = cur.execute(
+                "SELECT seq FROM evidence WHERE ts >= ? ORDER BY seq ASC LIMIT 1",
+                (cutoff,),
+            ).fetchone()
+            keep_from_seq = min(int(first_kept[0]), max_seq) if first_kept is not None else max_seq
+
+            prune_target = cur.execute(
+                "SELECT seq, record_hash FROM evidence WHERE seq < ? ORDER BY seq DESC LIMIT 1",
+                (keep_from_seq,),
+            ).fetchone()
+            if prune_target is None:
+                self._conn.commit()
+                return 0
+
+            prune_seq = int(prune_target[0])
+            prune_hash = str(prune_target[1])
             cur.execute(
-                "DELETE FROM evidence WHERE ts < ? AND seq < ?",
-                (cutoff, max_seq),
+                "INSERT OR REPLACE INTO evidence_meta (key, value) VALUES (?, ?)",
+                ("pruned_through_seq", str(prune_seq)),
             )
+            cur.execute(
+                "INSERT OR REPLACE INTO evidence_meta (key, value) VALUES (?, ?)",
+                ("pruned_through_hash", prune_hash),
+            )
+            cur.execute(
+                "INSERT OR REPLACE INTO evidence_meta (key, value) VALUES (?, ?)",
+                ("pruned_at", now_dt.isoformat()),
+            )
+            cur.execute("DELETE FROM evidence WHERE seq <= ?", (prune_seq,))
             deleted = cur.rowcount if cur.rowcount is not None and cur.rowcount > 0 else 0
             self._conn.commit()
             return deleted
@@ -690,9 +744,10 @@ class EvidenceStore:
             """
         ).fetchall()
 
+        pruned_seq, pruned_hash = self._read_prune_baseline()
         issues: list[VerificationIssue] = []
-        expected_seq = 1
-        expected_prev_hash = GENESIS_HASH
+        expected_seq = pruned_seq + 1
+        expected_prev_hash = pruned_hash
         seq_to_hash: dict[int, str] = {}
 
         for raw in rows:
@@ -770,7 +825,7 @@ class EvidenceStore:
             expected_cp_from = cp.seq_to + 1
 
             actual_hash = seq_to_hash.get(cp.seq_to)
-            if actual_hash != cp.last_hash:
+            if cp.seq_to > pruned_seq and actual_hash != cp.last_hash:
                 issues.append(
                     VerificationIssue(
                         seq=cp.seq_to,

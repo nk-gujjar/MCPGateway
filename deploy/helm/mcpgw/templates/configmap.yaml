@@ -11,15 +11,27 @@ data:
       port: 8787
       stateless_http: {{ .Values.gateway.statelessHttp }}
     storage:
-      url: {{ .Values.gateway.postgresUrl | quote }}
+      url: "${DATABASE_URL}"
       redis:
-        url: {{ .Values.gateway.redisUrl | quote }}
+        url: "${REDIS_URL}"
     policy_file: /etc/mcpgw/policy.yaml
     pins:
       first_seen: hold
       quarantine_severity: high
     runs:
       fragment_buffer_enabled: true
+    control:
+      admin_enabled: {{ .Values.gateway.adminEnabled }}
+      admin_groups:
+        {{- toYaml .Values.gateway.adminGroups | nindent 8 }}
+    {{- if .Values.gateway.identities }}
+    identities:
+      {{- toYaml .Values.gateway.identities | nindent 6 }}
+    {{- end }}
+    {{- if .Values.gateway.servers }}
+    servers:
+      {{- toYaml .Values.gateway.servers | nindent 6 }}
+    {{- end }}
   policy.yaml: |
     version: 1
     defaults:
@@ -42,3 +54,6 @@ data:
         match: { tag: egress }
         when: { flow_match: true }
         decision: ask
+      {{- if .Values.gateway.policyRules }}
+      {{- toYaml .Values.gateway.policyRules | nindent 6 }}
+      {{- end }}
