@@ -1,6 +1,7 @@
 # mcp-verigate
 
 [![CI](https://github.com/nk-gujjar/MCPGateway/actions/workflows/ci.yml/badge.svg)](https://github.com/nk-gujjar/MCPGateway/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/badge/PyPI-mcp--verigate-blue.svg)](https://pypi.org/project/mcp-verigate/)
 [![TestPyPI](https://img.shields.io/badge/TestPyPI-mcp--verigate-orange.svg)](https://test.pypi.org/project/mcp-verigate/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](pyproject.toml)
@@ -8,15 +9,50 @@
 
 A **verifiable MCP gateway**: one MCP endpoint in front of every MCP server a client uses, with run-scoped provenance, tool definition pinning, deterministic policy enforcement, encrypted credential brokering, and Ed25519-signed, externally anchored evidence.
 
-> **Version `1.0.1`** — Distributed as **`mcp-verigate`** (Python import package `mcpgw`; CLI commands `mcp-verigate` and `mcpgw`). Supports dual-era MCP (`2025-11-25` handshake + native `2026-07-28` stateless HTTP & `subscriptions/listen`), local `stdio` and Team HA (`PostgreSQL` + `Redis` + Helm/Docker), SSRF/TLS pinning, and a reproducible MCPSecBench + concurrent load benchmark.
+> **Version `1.0.1`** — Distributed as **`mcp-verigate`** (Python import package `mcpgw`; CLI commands `mcp-verigate` and `mcpgw`). Supports dual-era MCP (`2025-11-25` handshake + native `2026-07-28` stateless HTTP & `subscriptions/listen`), local `stdio` and Team HA (`PostgreSQL` + `Redis` + Helm/Docker), SSRF/TLS pinning, prune-safe evidence retention, and a reproducible MCPSecBench + concurrent load benchmark.
+
+---
+
+## Architecture
+
+![mcpgw verifiable MCP gateway architecture](docs/mcpgw-architecture.png)
+
+Every MCP request passes through a five-stage pipeline backed by pure, I/O-free policy, provenance, inspection, and hashing modules:
+
+1. **Edge** (`mcpgw.edge`) — Single `stdio` or Streamable HTTP (`/mcp`) entrypoint supporting both handshake-era (`2025-11-25`) and native `2026-07-28` stateless HTTP (`subscriptions/listen`). Enforces request size limits (1 MiB default), Bearer/OAuth auth, and explicit denials for upstream `sampling/createMessage`, `elicitation/create`, `resources/read`, and `prompts/get`.
+2. **Run context & tool resolution** (`mcpgw.identity`, `mcpgw.registry`, `mcpgw.pins`) — Resolves caller identity/RBAC (`identity`, `group`, `role`), API-key lifecycle (rotation, expiry, revocation) or OAuth 2.1 JWT (`RS256`/`ES256`/`EdDSA`), and run binding strength (`strong` HMAC run token with `jti` revocation, `medium` `X-MCPGW-Run-Id` / `_meta["mcpgw/run_id"]`, or `weak` idle window). Namespaces upstream tools as `alias__tool` (≤64 chars), canonicalizes & SHA-256-pins tool definitions (`tofu` / `hold`), inspects definitions for poisoning, and hides/quarantines drifted tools.
+3. **Policy engine & approvals** (`mcpgw.policy`, `mcpgw.provenance`, `mcpgw.inspect`, `mcpgw.approvals`) — Fast-path checks on identity, tool, tags (`defaults.auto_tag_sinks: true`), trust tier, and rate/budget/loop limits (<1 ms). Deep-path checks run argument inspection, run-scoped labels (`private`, `untrusted`, etc.), hashed-shingle & cross-call fragment buffer flow checks, and an optional async semantic judge (with bounded LRU+TTL buffers). Decisions are always `allow`, `deny`, or `ask` (routed to CLI, Slack webhook, or `/admin/` UI) with explicit reason codes and rule IDs. Supports zero-restart policy hot reload (`SIGHUP`, mtime watch, Admin API).
+4. **Router** (`mcpgw.edge`, `mcpgw.creds`) — Terminates client tokens at the gateway (zero passthrough), injects upstream auth from `headers`, `headers_env`, or AES-256-GCM envelope-encrypted `credential_ref`, enforces same-origin `307`/`308` redirects, SSRF/DNS-rebinding protection (including RFC 6052 NAT64 unwrapping) & TLS leaf/SPKI pinning, per-call timeouts, circuit breakers, and retries on `idempotent`-tagged tools.
+5. **Result inspector** (`mcpgw.inspect.results`) — Scans outputs for prompt injection, credentials, and oversize payloads (`pass`, `redact`, `truncate`, `quarantine_result`) and attaches provenance labels for the run.
+
+- **Stores** (`mcpgw.evidence`, `mcpgw.storage`) — Single-process **SQLite (WAL, `synchronous=FULL`)** by default; **PostgreSQL** (`pg_advisory_xact_lock` serialized evidence chain) + **Redis** (`RedisRunStore` atomic `WATCH`/`MULTI` fingerprint merges, `RedisCounterStore`, `RedisJtiRevocationStore`) in Team HA mode. Evidence uses a canonical JSON SHA-256 hash chain with Ed25519 checkpoints, external anchors (`file`, SSRF-guarded `webhook`, and `s3_object_lock` via `mcp-verigate[s3]`), and prune-safe `evidence_meta` baseline verification.
+- **Observability** (`mcpgw.obs`) — Isolated OpenTelemetry traces/metrics and optional secret-scrubbed Langfuse OTLP export correlated by `run_id`.
+- **Operate & verify** (`mcpgw.cli`, `mcpgw.admin`, `bench/`) — CLI tooling, CSP-hardened read-only `/admin/` UI (with live approvals & policy reload), and reproducible benchmark harness.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for schemas, reason codes, and failure behavior.
 
 ---
 
 ## Installation
 
-### From TestPyPI
+**Prerequisites:** Python `>=3.12` (and Node.js `>=24` if you run `npx`-based upstream MCP servers).
 
-The package is currently published on [TestPyPI (`mcp-verigate`)](https://test.pypi.org/project/mcp-verigate/). Because runtime dependencies are hosted on PyPI, include PyPI as an extra index:
+Both `mcp-verigate` and `mcpgw` CLI entrypoints are installed (invoking `mcpgw.cli:main`). The Python import package name is **`mcpgw`**.
+
+### Option 1: From PyPI
+
+```bash
+# Using pip
+pip install mcp-verigate
+
+# Or using uv
+uv pip install mcp-verigate
+
+# With optional S3 Object Lock checkpoint anchor support (boto3)
+pip install "mcp-verigate[s3]"
+```
+
+*(If installing a pre-release or build currently hosted on [TestPyPI](https://test.pypi.org/project/mcp-verigate/), add PyPI as an extra index so runtime dependencies resolve:)*
 
 ```bash
 # Using uv
@@ -33,35 +69,70 @@ pip install \
   mcp-verigate
 ```
 
-Both `mcp-verigate` and `mcpgw` CLI entrypoints are installed (invoking `mcpgw.cli:main`). Verify the installation:
+Verify the installation:
 
 ```bash
 mcp-verigate --help
 python -c "import mcpgw; print(mcpgw.__version__)"
 ```
 
-### From Source
+### Option 2: From Source (`git clone`)
 
 ```bash
+git clone https://github.com/nk-gujjar/MCPGateway.git
+cd MCPGateway
+
+# Using uv (recommended, uses uv.lock)
 uv sync --locked
+uv run mcpgw --help
+uv run python -c "import mcpgw; print(mcpgw.__version__)"
+
+# Or using pip (editable install with optional S3 extra)
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[s3]"
+mcpgw --help
 ```
 
 > Release maintainers: see [`docs/PYPI_RELEASE.md`](docs/PYPI_RELEASE.md) for TestPyPI and PyPI Trusted Publisher configuration and `.github/workflows/release.yml` usage.
 
 ---
 
-## Claude Desktop Quickstart (`gateway.desktop.yaml`)
+## Using `mcp-verigate` in Your Setup
 
-1. Install & generate an Ed25519 evidence signing keypair:
+### 1. Run as a Gateway Server (Agentic Systems & MCP Clients)
+
+Generate an Ed25519 signing keypair and an API key, audit your config, and start the gateway in front of your upstream MCP servers (see [`config/gateway.yaml`](config/gateway.yaml) and [`config/policy.yaml`](config/policy.yaml)):
+
+```bash
+# If installed from PyPI (omit `uv run` prefix)
+mcpgw keys init --priv ./mcpgw.key --pub ./mcpgw.pub
+mcpgw keys new-apikey --identity my-agent   # add the printed key_hash to gateway.yaml
+mcpgw doctor --config config/gateway.yaml
+
+# Streamable HTTP (for LangGraph, CrewAI, PydanticAI, OpenAI Agents, custom agents)
+mcpgw serve --transport http --config config/gateway.yaml --host 127.0.0.1 --port 8787
+```
+
+*(From a `git clone` with `uv`, prefix commands with `uv run`, e.g. `uv run mcpgw serve ...`.)*
+
+Point your agent's MCP client to **`http://127.0.0.1:8787/mcp`** with:
+- `Authorization: Bearer mcpgw_<id>_<secret>`
+- A per-run identifier for isolated provenance across concurrent runs:
+  - `X-MCPGW-Run-Id: <run_id>` header or `_meta["mcpgw/run_id"]` (`medium` binding), **or**
+  - a gateway-minted HMAC run token from `POST /control/run-tokens` (`strong` binding, revocable via `POST /control/run-tokens/revoke`).
+
+Exposed HTTP endpoints: `/mcp` (MCP Streamable HTTP), `/healthz` (public liveness), `/control/run-tokens` (run-token mint/revoke), and `/admin/` (Bearer-gated dashboard, approvals, and hot reload).
+
+### 2. Claude Desktop Quickstart (`gateway.desktop.yaml`)
+
+1. Generate an Ed25519 evidence signing keypair and audit your config:
    ```bash
    uv sync --locked
    uv run mcpgw keys init --priv ./mcpgw.key --pub ./mcpgw.pub
-   ```
-2. Audit your configuration with `mcpgw doctor`:
-   ```bash
    uv run mcpgw doctor --config config/gateway.desktop.yaml
    ```
-3. Configure Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS) to launch **only** `mcpgw` using [`config/gateway.desktop.yaml`](config/gateway.desktop.yaml):
+2. Configure Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS) to launch **only** `mcpgw` using [`config/gateway.desktop.yaml`](config/gateway.desktop.yaml):
    ```json
    {
      "mcpServers": {
@@ -76,9 +147,55 @@ uv sync --locked
      }
    }
    ```
-   *(Or run `uv run mcpgw import claude-desktop --apply --yes` to back up your existing config and migrate automatically.)*
+   *(If installed globally from PyPI, set `"command": "mcp-verigate"` and `"args": ["serve", "--transport", "stdio", "--config", "/abs/path/to/gateway.yaml"]`. Or run `mcpgw import claude-desktop --apply --yes` to back up your existing config and migrate automatically. Remove direct server entries so the client cannot bypass the gateway.)*
 
 See [`docs/DEMO.md`](docs/DEMO.md) and run `uv run python scripts/demo_trifecta.py` to watch a live trifecta block, rugpull `mcpgw pins diff`, and external anchor verification.
+
+### 3. Embed as a Python Library
+
+Import `mcpgw` directly to embed the gateway or reuse the pure policy/inspection/provenance/evidence modules in your own tool loop:
+
+```python
+import asyncio
+from pathlib import Path
+from mcpgw.edge import GatewayServer
+from mcpgw.policy import load_policy
+from mcpgw.registry import load_config
+
+async def main() -> None:
+    cfg = load_config(Path("config/gateway.yaml"))
+    policy = load_policy(Path("config/policy.yaml"))
+    gw = GatewayServer(cfg, policy=policy, config_dir=Path("config"))
+
+    await gw.serve_http(host="127.0.0.1", port=8787)
+    # Or: await gw.serve_stdio()
+    # Or mount inside an existing ASGI stack:
+    # async with gw.lifespan_context():
+    #     asgi_app = gw.build_http_app(host="127.0.0.1")
+
+asyncio.run(main())
+```
+
+Pure fast-path policy evaluation without starting a server:
+
+```python
+from pathlib import Path
+from mcpgw.identity import RunContext
+from mcpgw.policy import Operation, evaluate_fast, load_policy
+
+policy = load_policy(Path("config/policy.yaml"))
+ctx = RunContext(
+    request_id="req-1",
+    trace_id="trace-1",
+    identity="my-agent",
+    groups=frozenset({"engineers"}),
+    run_id="run-42",
+    binding="strong",
+)
+op = Operation(method="tools/call", server="fs", tool="read_file", tags=frozenset(), trust_tier="high")
+decision = evaluate_fast(policy, ctx, op)
+print(decision.verdict, decision.reason, decision.rule_id, decision.needs_inspection)
+```
 
 ---
 
@@ -100,11 +217,13 @@ See [`docs/DEMO.md`](docs/DEMO.md) and run `uv run python scripts/demo_trifecta.
 
 ## Reproducible Benchmarks
 
-One-liner to reproduce the full security benchmark (45 scenarios including 34 MCPSecBench cases + 60 benign calls) and concurrent load sweep (50–500 clients):
+One-liner to reproduce the full security benchmark (45 scenarios including 34 MCPSecBench cases + 60 benign calls) and concurrent load sweep (50–500 clients) from a `git clone`:
 
 ```bash
 uv run mcpgw bench run --all && uv run mcpgw bench load --clients 50 100 500
 ```
+
+*(Recorded results below were measured on `1.0.0`; see the full reports for commit and policy hash metadata.)*
 
 ### Security Benchmark Summary ([`bench/results/phase-7.md`](bench/results/phase-7.md))
 
@@ -135,37 +254,44 @@ Workload: MCP `2026-07-28` stateless HTTP `/mcp` + Bearer auth + `enforce` polic
 
 ## Key CLI Commands
 
+*(When installed via PyPI, invoke `mcpgw` or `mcp-verigate` directly without `uv run`.)*
+
 ```bash
 # Configuration & security posture audit
-uv run mcpgw validate-config --config config/gateway.yaml
-uv run mcpgw doctor --config config/gateway.yaml
+mcpgw validate-config --config config/gateway.yaml
+mcpgw doctor --config config/gateway.yaml
 
 # Policy validation, linting, unit testing, audit reporting & simulation
-uv run mcpgw policy check config/policy.yaml
-uv run mcpgw policy lint config/policy.yaml
-uv run mcpgw policy test config/policy.yaml --cases tests.yaml
-uv run mcpgw policy audit-report --db ./mcpgw.db --simulate config/policy.candidate.yaml
+mcpgw policy check config/policy.yaml
+mcpgw policy lint config/policy.yaml
+mcpgw policy test config/policy.yaml --cases tests.yaml
+mcpgw policy audit-report --db ./mcpgw.db --simulate config/policy.candidate.yaml
 
 # Serve (stdio or Streamable HTTP with optional 2026-07-28 stateless_http: true)
-uv run mcpgw serve --transport stdio --config config/gateway.yaml
-uv run mcpgw serve --transport http --config config/gateway.yaml --host 127.0.0.1 --port 8787
+mcpgw serve --transport stdio --config config/gateway.yaml
+mcpgw serve --transport http --config config/gateway.yaml --host 127.0.0.1 --port 8787
 
 # Keys, rotation, & revocation
-uv run mcpgw keys new-apikey --identity ci-agent
-uv run mcpgw keys rotate-apikey --identity ci-agent --config config/gateway.yaml
-uv run mcpgw keys revoke-apikey --identity ci-agent --config config/gateway.yaml
-uv run mcpgw keys init --priv ./mcpgw.key --pub ./mcpgw.pub
+mcpgw keys new-apikey --identity ci-agent
+mcpgw keys rotate-apikey --identity ci-agent --config config/gateway.yaml
+mcpgw keys revoke-apikey --identity ci-agent --config config/gateway.yaml
+mcpgw keys init --priv ./mcpgw.key --pub ./mcpgw.pub
+
+# Encrypted upstream credentials
+mcpgw creds set github-pat --config config/gateway.yaml --header Authorization --value-stdin
+mcpgw creds list --config config/gateway.yaml
+mcpgw creds rotate-kek --config config/gateway.yaml
 
 # Evidence verification (with Ed25519 pubkey + external anchors), SIEM export & pruning
-uv run mcpgw evidence verify --db ./mcpgw.db --pubkey ./mcpgw.pub --anchor ./anchor.jsonl
-uv run mcpgw evidence export --db ./mcpgw.db --format otlp -o evidence.otlp.json
-uv run mcpgw evidence prune --db ./mcpgw.db --retention-days 90
+mcpgw evidence verify --db ./mcpgw.db --pubkey ./mcpgw.pub --anchor ./anchor.jsonl
+mcpgw evidence export --db ./mcpgw.db --format otlp -o evidence.otlp.json
+mcpgw evidence prune --db ./mcpgw.db --retention-days 90
 
 # Pins & human-in-the-loop approvals (also available in /admin/ UI)
-uv run mcpgw pins list --db ./mcpgw.db
-uv run mcpgw pins diff server__tool --db ./mcpgw.db
-uv run mcpgw approvals list --db ./mcpgw.db
-uv run mcpgw approvals approve apr_1234567890ab --scope call --db ./mcpgw.db
+mcpgw pins list --db ./mcpgw.db
+mcpgw pins diff server__tool --db ./mcpgw.db
+mcpgw approvals list --db ./mcpgw.db
+mcpgw approvals approve apr_1234567890ab --scope call --db ./mcpgw.db
 ```
 
 ---
